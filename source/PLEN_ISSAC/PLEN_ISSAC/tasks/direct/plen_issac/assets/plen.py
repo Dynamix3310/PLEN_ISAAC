@@ -1,0 +1,124 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Configuration for the PLEN2-based low-cost gear-driven humanoid (MG90S servos).
+
+USD generated from ``source/PLEN_ISSAC/urdf/plen.urdf`` via ``scripts/tools/convert_urdf.py``
+(Phase 1). Not committed to the repo (``.gitignore`` excludes ``*.usd*``) -- regenerate locally
+before first use.
+"""
+
+from pathlib import Path
+
+import isaaclab.sim as sim_utils
+from isaaclab.actuators import ImplicitActuatorCfg
+from isaaclab.assets.articulation import ArticulationCfg
+
+# source/PLEN_ISSAC/PLEN_ISSAC/tasks/direct/plen_issac/assets/plen.py -> parents[5] == source/PLEN_ISSAC
+_PROJECT_ROOT = Path(__file__).resolve().parents[5]
+PLEN_USD_PATH = str(_PROJECT_ROOT / "usd" / "plen" / "plen.usd")
+
+##
+# Configuration - Actuators.
+##
+# Both groups are placeholder PD gains pending Phase 5's actuator-net system ID; the USD's own
+# joint-drive gains (set uniformly at conversion time) are overridden per-group here.
+
+# 12 leg joints -- the paper's actual RL action space (target joint angle, position control).
+# MG90S datasheet: stall torque ~1.8 kgf*cm (~0.18 Nm) @4.8V, no-load speed ~600 deg/s (~10.5 rad/s).
+# Note: stiffness/damping (a P/D *gain*, Nm/rad) is not the same quantity as stall torque (a
+# force *limit*, Nm) -- an early placeholder conflated the two (stiffness=2.0) and produced a
+# joint too soft to resist gravity at all: the robot measurably tilted ~22 deg in a single physics
+# step under zero action and fell within ~2 policy steps (caught by Phase 2's smoke test). A real
+# digital/analog hobby servo's internal position loop is comparatively stiff up to its torque
+# limit, so this now models that as high stiffness capped by the real effort_limit_sim, pending
+# Phase 5's actual system-ID replacement.
+PLEN_LEG_ACTUATOR_CFG = ImplicitActuatorCfg(
+    joint_names_expr=[
+        "rb_servo_r_hip",
+        "r_hip_r_thigh",
+        "r_thigh_r_knee",
+        "r_knee_r_shin",
+        "r_shin_r_ankle",
+        "r_ankle_r_foot",
+        "lb_servo_l_hip",
+        "l_hip_l_thigh",
+        "l_thigh_l_knee",
+        "l_knee_l_shin",
+        "l_shin_l_ankle",
+        "l_ankle_l_foot",
+    ],
+    effort_limit_sim=0.18,
+    velocity_limit_sim=10.5,
+    stiffness=20.0,
+    damping=0.6,
+)
+
+# 6 arm joints -- locked at a fixed default pose via high stiffness rather than converted to
+# `fixed` joints in the URDF, so they could be actuated later without a USD re-conversion.
+PLEN_ARM_ACTUATOR_CFG = ImplicitActuatorCfg(
+    joint_names_expr=[
+        "torso_r_shoulder",
+        "r_shoulder_rs_servo",
+        "re_servo_r_elbow",
+        "torso_l_shoulder",
+        "l_shoulder_ls_servo",
+        "le_servo_l_elbow",
+    ],
+    effort_limit_sim=0.18,
+    velocity_limit_sim=10.5,
+    stiffness=50.0,
+    damping=1.0,
+)
+
+##
+# Configuration - Articulation.
+##
+
+PLEN_CFG = ArticulationCfg(
+    spawn=sim_utils.UsdFileCfg(
+        usd_path=PLEN_USD_PATH,
+        activate_contact_sensors=True,
+        rigid_props=sim_utils.RigidBodyPropertiesCfg(
+            disable_gravity=False,
+            retain_accelerations=False,
+            linear_damping=0.0,
+            angular_damping=0.0,
+            max_linear_velocity=1000.0,
+            max_angular_velocity=1000.0,
+            max_depenetration_velocity=1.0,
+        ),
+        articulation_props=sim_utils.ArticulationRootPropertiesCfg(
+            enabled_self_collisions=True,
+            solver_position_iteration_count=4,
+            solver_velocity_iteration_count=0,
+        ),
+    ),
+    init_state=ArticulationCfg.InitialStateCfg(
+        # placeholder standing height -- PLEN2-class robots are ~20cm tall; not measured from the
+        # actual mesh/FK chain, so verify/adjust from the first Phase 2 video check (robot should
+        # neither float above nor clip into the ground plane at reset).
+        pos=(0.0, 0.0, 0.20),
+        joint_pos={
+            # zero pose for all 18 joints -- confirmed within each joint's URDF limits.
+            ".*": 0.0,
+        },
+    ),
+    actuators={
+        "legs": PLEN_LEG_ACTUATOR_CFG,
+        "arms": PLEN_ARM_ACTUATOR_CFG,
+    },
+    soft_joint_pos_limit_factor=0.95,
+)
+"""Configuration for the PLEN2-based gear-driven humanoid.
+
+12 actuated leg joints (position control, MG90S placeholder gains pending Phase 5 system ID),
+6 locked arm joints (high-stiffness hold at the zero pose). Three IMU mount points, matching the
+Katayama et al. (2504.00614) foot-mounted-IMU configuration referenced in the research proposal,
+are wired as Isaac Lab sensors in Phase 2 (not USD geometry): the torso body directly, plus the
+existing ``rfs_link``/``lfs_link`` foot-sensor-plate prims (mass bumped from an 8-microgram Gazebo
+placeholder to ~2g so they survive USD conversion as distinct rigid bodies -- see the URDF comment
+at those links).
+"""

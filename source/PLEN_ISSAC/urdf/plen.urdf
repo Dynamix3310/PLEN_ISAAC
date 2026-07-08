@@ -1198,10 +1198,15 @@
     </inertial>
   </link>
   <link name="rfs_link">
+    <!-- mass/inertia bumped from an 8-microgram Gazebo placeholder to an approximate real
+         MPU6050 breakout board (~2 g) so this link (a) reflects real sim-to-real mass and
+         (b) is not silently merged into 'r_foot' by the URDF->USD fixed-joint-merge default,
+         since it now hosts both the foot contact sensor and the right-foot IMU (Isaac Lab
+         ImuCfg, wired in Phase 2) -->
     <inertial>
       <origin rpy="0 0 0" xyz="0 0 0"/>
-      <mass value="0.000008"/>
-      <inertia ixx="1.28e-08" ixy="0.0" ixz="0.0" iyy="1.28e-08" iyz="0.0" izz="1.28e-08"/>
+      <mass value="0.002"/>
+      <inertia ixx="6.594e-07" ixy="0.0" ixz="0.0" iyy="2.809e-07" iyz="0.0" izz="9.391e-07"/>
     </inertial>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
@@ -1381,10 +1386,15 @@
     </inertial>
   </link>
   <link name="lfs_link">
+    <!-- mass/inertia bumped from an 8-microgram Gazebo placeholder to an approximate real
+         MPU6050 breakout board (~2 g) so this link (a) reflects real sim-to-real mass and
+         (b) is not silently merged into 'l_foot' by the URDF->USD fixed-joint-merge default,
+         since it now hosts both the foot contact sensor and the left-foot IMU (Isaac Lab
+         ImuCfg, wired in Phase 2) -->
     <inertial>
       <origin rpy="0 0 0" xyz="0 0 0"/>
-      <mass value="0.000008"/>
-      <inertia ixx="1.28e-08" ixy="0.0" ixz="0.0" iyy="1.28e-08" iyz="0.0" izz="1.28e-08"/>
+      <mass value="0.002"/>
+      <inertia ixx="6.594e-07" ixy="0.0" ixz="0.0" iyy="2.809e-07" iyz="0.0" izz="9.391e-07"/>
     </inertial>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>

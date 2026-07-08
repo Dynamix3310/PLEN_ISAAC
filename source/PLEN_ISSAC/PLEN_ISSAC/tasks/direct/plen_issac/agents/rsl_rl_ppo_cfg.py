@@ -13,7 +13,10 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     num_steps_per_env = 16
     max_iterations = 150
     save_interval = 50
-    experiment_name = "cartpole_direct"
+    # renamed from "cartpole_direct"; hidden dims/hyperparameters are still cartpole-scale
+    # placeholders here -- full tuning (RND, network size, iteration budget) is Phase 6's job,
+    # this rename only keeps Phase 2's smoke-test logs from landing under a misleading name.
+    experiment_name = "plen_direct"
     policy = RslRlPpoActorCriticCfg(
         init_noise_std=1.0,
         actor_obs_normalization=False,

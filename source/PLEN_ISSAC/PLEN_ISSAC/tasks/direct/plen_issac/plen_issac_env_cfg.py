@@ -1,48 +1,244 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-from isaaclab_assets.robots.cartpole import CARTPOLE_CFG
-
+import isaaclab.envs.mdp as mdp
 from isaaclab.assets import ArticulationCfg
 from isaaclab.envs import DirectRLEnvCfg
+from isaaclab.managers import EventTermCfg as EventTerm
+from isaaclab.managers import SceneEntityCfg
 from isaaclab.scene import InteractiveSceneCfg
+from isaaclab.sensors import ContactSensorCfg, ImuCfg
 from isaaclab.sim import SimulationCfg
 from isaaclab.utils import configclass
+
+from . import mdp as plen_mdp
+from .actuators import Mg90sProxyCfg
+from .assets import PLEN_CFG
+
+# 12 leg joints -- the RL action space (target joint angle, position control).
+LEG_JOINT_NAMES = [
+    "rb_servo_r_hip", "r_hip_r_thigh", "r_thigh_r_knee", "r_knee_r_shin", "r_shin_r_ankle", "r_ankle_r_foot",
+    "lb_servo_l_hip", "l_hip_l_thigh", "l_thigh_l_knee", "l_knee_l_shin", "l_shin_l_ankle", "l_ankle_l_foot",
+]
+
+
+@configclass
+class EventCfg:
+    """Domain randomization -- Katayama et al. (2504.00614) Table IV, transcribed as given. Total
+    robot mass is ~1.5 kg (measured from the converted USD, close to EVAL-03's 1.73 kg), so the
+    paper's absolute ranges are used directly rather than rescaled.
+
+    Mass/friction/restitution/COM/actuator-gain terms fire once at episode reset ("reset" mode,
+    i.e. per-env whenever that env resets, not literally once at startup -- gives each new episode
+    a freshly-sampled physical configuration, standard Legged-Gym-style practice). Push is
+    "interval" mode (periodic, independent of episode boundaries).
+    """
+
+    physics_material = EventTerm(
+        func=plen_mdp.randomize_friction_restitution_and_track,
+        mode="reset",
+        params={
+            "asset_cfg": SceneEntityCfg("robot"),
+            "static_friction_range": (0.1, 1.0),
+            "dynamic_friction_range": (0.1, 1.0),
+            "restitution_range": (0.0, 0.1),
+        },
+    )
+
+    add_base_mass = EventTerm(
+        func=mdp.randomize_rigid_body_mass,
+        mode="reset",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names="torso"),
+            "mass_distribution_params": (0.0, 0.2),
+            "operation": "add",
+        },
+    )
+
+    com_displacement = EventTerm(
+        func=plen_mdp.randomize_com_and_track,
+        mode="reset",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names="torso"),
+            "com_range": {"x": (-0.05, 0.05), "y": (-0.05, 0.05), "z": (-0.05, 0.05)},
+        },
+    )
+
+    actuator_gains = EventTerm(
+        func=mdp.randomize_actuator_gains,
+        mode="reset",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", joint_names=LEG_JOINT_NAMES),
+            "stiffness_distribution_params": (0.9, 1.1),
+            "damping_distribution_params": (0.5, 1.5),
+            "operation": "scale",
+        },
+    )
+
+    # placeholder magnitude -- Table IV doesn't give an explicit push force/torque range (only
+    # implies pushing exists, via the "Base push force/torque" privileged observation rows in
+    # Table I); scaled to plausibly perturb a 1.5 kg robot without immediately toppling it every
+    # time. Tune once Phase 6 shows whether this is too aggressive/weak.
+    push_robot = EventTerm(
+        func=plen_mdp.push_robot_and_track,
+        mode="interval",
+        interval_range_s=(2.0, 5.0),
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names="torso"),
+            "force_range": (-0.3, 0.3),
+            "torque_range": (-0.01, 0.01),
+        },
+    )
 
 
 @configclass
 class PlenIssacEnvCfg(DirectRLEnvCfg):
     # env
-    decimation = 2
-    episode_length_s = 5.0
+    # 1000 Hz physics / 100 Hz policy, matching the paper's control architecture exactly
+    # (PD + low-pass filter at 1000 Hz, policy inference at 100 Hz).
+    decimation = 10
+    episode_length_s = 20.0
     # - spaces definition
-    action_space = 1
-    observation_space = 4
-    state_space = 0
+    action_space = 12
+    # proprioceptive-only ("policy" key): matches paper Table I's checked "Obs." column exactly --
+    # cmd(3) + base IMU acc/gyro(3+3) + base proj. gravity(3) + joint pos/vel(12+12) + last action(12)
+    # + feet IMU acc/gyro(3+3 x2 feet = 12) = 60.
+    observation_space = 60
+    # proprioceptive + privileged ("critic" key, asymmetric actor-critic): adds noiseless joint
+    # pos/vel(12+12), base lin vel(3), noiseless proj. gravity(3), push force/torque(3+3),
+    # feet contact forces(6)/flags(2)/target flags(2), added mass(1), COM disp(3), friction(1),
+    # restitution(1) = +52 over the proprioceptive 60. No height-scan term (deliberately omitted --
+    # see Phase 2 plan note: keeps the "cheap sensors only" cost thesis and this machine's VRAM
+    # budget; foot-IMU vibration history via the Phase 7 TCN substitutes for terrain perception).
+    state_space = 112
 
     # simulation
-    sim: SimulationCfg = SimulationCfg(dt=1 / 120, render_interval=decimation)
+    sim: SimulationCfg = SimulationCfg(dt=1 / 1000, render_interval=decimation)
 
-    # robot(s)
-    robot_cfg: ArticulationCfg = CARTPOLE_CFG.replace(prim_path="/World/envs/env_.*/Robot")
+    # robot
+    robot_cfg: ArticulationCfg = PLEN_CFG.replace(prim_path="/World/envs/env_.*/Robot")
 
-    # scene
-    scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=4096, env_spacing=4.0, replicate_physics=True)
+    # sensors -- three IMUs (torso + both feet), matching the Katayama et al. (2504.00614)
+    # foot-mounted-IMU configuration the research proposal explicitly references. Attached to
+    # existing body prims (no new USD geometry needed -- see assets/plen.py's docstring).
+    imu_torso: ImuCfg = ImuCfg(prim_path="/World/envs/env_.*/Robot/torso", update_period=0.0)
+    imu_l_foot: ImuCfg = ImuCfg(prim_path="/World/envs/env_.*/Robot/lfs_link", update_period=0.0)
+    imu_r_foot: ImuCfg = ImuCfg(prim_path="/World/envs/env_.*/Robot/rfs_link", update_period=0.0)
 
-    # custom parameters/scales
-    # - controllable joint
-    cart_dof_name = "slider_to_cart"
-    pole_dof_name = "cart_to_pole"
-    # - action scale
-    action_scale = 100.0  # [N]
-    # - reward scales
-    rew_scale_alive = 1.0
-    rew_scale_terminated = -2.0
-    rew_scale_pole_pos = -1.0
-    rew_scale_cart_vel = -0.01
-    rew_scale_pole_vel = -0.005
-    # - reset states/conditions
-    initial_pole_angle_range = [-0.25, 0.25]  # pole angle sample range on reset [rad]
-    max_cart_pos = 3.0  # reset if cart exceeds this position [m]
+    # whole-body contact sensor -- used for feet air-time (Phase 3 reward) and torso-contact
+    # termination. history_length=3 matches the ANYmal-C Direct reference task's convention.
+    contact_sensor: ContactSensorCfg = ContactSensorCfg(
+        prim_path="/World/envs/env_.*/Robot/.*",
+        history_length=3,
+        update_period=0.0,
+        track_air_time=True,
+    )
+
+    # scene -- num_envs is a placeholder; Phase 2's own smoke-test sweep (per NOTES_INSTALL.md's
+    # cartpole-derived ceiling of "no real ceiling found up to 4096 on CPU PhysX for a 2-body
+    # system") must be re-run for this ~18-body articulation with contact sensors before treating
+    # this number as final.
+    scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=256, env_spacing=2.5, replicate_physics=True)
+
+    # domain randomization -- see EventCfg above for the physics-simulation-side terms (mass,
+    # friction, restitution, COM, actuator gains, push).
+    events: EventCfg = EventCfg()
+
+    ##
+    # Observation noise / sensor bias -- Katayama et al. Table II (noise scales) and the sensor-bias
+    # rows of Table IV (encoder offset, IMU accel/gyro offset). Applied only to the proprioceptive
+    # ("policy") observation branch in plen_issac_env.py, never to the privileged ("critic") branch
+    # -- the whole point of privileged learning is the teacher sees ground truth.
+    ##
+    # Table II noise scales (applied as uniform(-scale, scale) additive noise, Legged-Gym convention)
+    noise_imu_accel = 4.0  # m/s^2
+    noise_imu_gyro = 0.1  # rad/s
+    noise_projected_gravity = 0.05
+    noise_joint_pos = 0.05  # rad
+    noise_joint_vel = 1.0  # rad/s
+    # Table IV per-env sensor bias ranges (sampled once per episode reset, held fixed for the
+    # episode -- unlike the per-step noise above, these model a fixed calibration offset).
+    bias_joint_encoder_range = (-0.01, 0.01)  # rad
+    bias_imu_accel_range = (-0.1, 0.1)  # m/s^2
+    bias_imu_gyro_range = (-0.005, 0.005)  # rad/s
+
+    # system delay (Table IV: [0, 10] ms) -- implemented as a per-env random delay, in units of
+    # physics substeps (dt=1ms at 1000 Hz sim, so 1 substep = 1ms), applied to the target joint
+    # position signal before the EMA filter (see _apply_action in plen_issac_env.py).
+    system_delay_max_steps = 10
+
+    # action processing
+    action_scale = 0.5  # [rad], scales raw policy output before adding to default joint pos
+    # EMA low-pass filter on the PD target, applied every physics substep (1000 Hz) per paper eq. 1:
+    # q_cmd(t) = ema_alpha * q_cmd(t-1) + (1 - ema_alpha) * a(t).
+    ema_alpha = 0.8
+
+    # Phase 5a: synthetic MG90S actuator proxy (backlash deadband + slew-rate limit), applied after
+    # the EMA filter -- see actuators/mg90s_proxy.py. Placeholder pending Phase 5b's real system ID.
+    actuator_proxy: Mg90sProxyCfg = Mg90sProxyCfg()
+
+    # velocity command ranges [m/s, m/s, rad/s] -- PLEN2 is a ~1kg mini-biped targeting ~5cm/s per
+    # the research proposal's expected results, so ranges are deliberately small vs. Legged-Gym-
+    # scale quadrupeds; tune once Phase 6 teacher training reveals what's actually achievable.
+    command_lin_vel_x_range = (-0.05, 0.05)
+    command_lin_vel_y_range = (-0.02, 0.02)
+    command_ang_vel_z_range = (-0.5, 0.5)
+
+    # termination
+    max_tilt_deg = 45.0  # matches the paper's own validation success criterion (Katayama Table VI-ish)
+
+    # gait clock (for the Phase 3 "contact state" reward's target-contact-flag signal and privileged
+    # "target feet contact flags" obs term) -- a simple fixed-frequency alternating trot/walk-in-place
+    # phase clock, not a learned/curriculum gait; revisit if Phase 6 shows this is too rigid a prior.
+    gait_cycle_time_s = 0.5
+
+    ##
+    # Reward weights -- Katayama et al. (2504.00614) Table III, transcribed as given except where
+    # noted. All per-step-rate terms are scaled by `step_dt` (matching the Isaac Lab Direct-workflow
+    # idiom, e.g. the ANYmal-C reference task -- equivalent to Legged Gym's own convention of
+    # pre-scaling reward weights by dt, which the paper explicitly says it builds on). Termination
+    # is NOT dt-scaled (a one-time penalty, not a rate).
+    ##
+    rew_lin_vel_tracking = 1.5  # exp(-1000*(v_xy-v_xy_cmd)^2) -- sharp; sanity-check in Phase 6, see note
+    rew_ang_vel_tracking = 1.0  # exp(-50*(wz-wz_cmd)^2)
+    rew_base_rotation = -5.0  # g_x,y^2 (projected gravity xy)
+    rew_base_height = -0.2  # (min(hz-h_target,0))^2
+    rew_lin_vel_penalty = -0.1  # v_z^2
+    rew_ang_vel_penalty = -0.2  # w_x,y^2
+    rew_contact_state = 0.3  # 1((Fz>0.1) == target contact flag)
+    rew_feet_air_time = 1.0  # (last_air_time - 0.5) * first_contact, Legged Gym / ANYmal convention
+    rew_feet_clearance = 0.2  # 1(zmin < z_swing < zmax) during swing phase
+    rew_stance_feet_slip = -0.1  # foot v_xy^2 + w_z^2 while in (target) stance
+    # Corrected direction vs. the paper's literal `exp(min(d-0.05,0))` transcription -- as literally
+    # written that formula is CONSTANT (-2.0) for any distance >= the 0.05m margin and *smaller* in
+    # magnitude as distance shrinks toward 0, i.e. backwards from the paper's own stated purpose
+    # ("penalties for self-collisions between left and right feet", Sec. III-C). Very likely a
+    # sign/subtraction-order artifact from PDF table extraction. Implemented here instead as
+    # `exp(min(margin - d, 0))`: ~full penalty when d < margin (too close), fading toward 0 once
+    # d >= margin (safe) -- see plen_issac_env.py's reward function for the exact expression.
+    rew_feet_distance = -2.0
+    rew_knee_distance = -2.0
+    rew_foot_knee_distance = -2.0
+    rew_joint_positions = -0.1  # |qJ - qJ_default|  (L1, not squared)
+    rew_joint_velocities = -5.0e-4  # qdot^2
+    rew_joint_accelerations = -1.0e-7  # qddot^2
+    rew_joint_torques = -5.0e-5  # tau^2
+    rew_action_rate = -0.01  # (a_t - a_{t-1})^2
+    rew_action_smoothness = -0.01  # (a_t - 2a_{t-1} + a_{t-2})^2 -- paper's table has a typo-looking
+    # "- 2a_{t-1} - a_{t-2}" (should be the standard 2nd-order-difference "+"); implemented as the
+    # standard finite-difference form, per Katayama's own eq. reference to the well-known pattern.
+    rew_termination = -200.0  # 1_termination -- NOT dt-scaled
+
+    # target standing height [m] for the "base height" reward -- same placeholder value as
+    # init_state.pos z in assets/plen.py (not measured from the mesh; see Phase 2 notes).
+    base_height_target = 0.20
+    # swing-foot clearance range [m] above ground for the "feet clearance" reward -- placeholder,
+    # tune once Phase 6 shows what gait height is actually achievable.
+    feet_clearance_min = 0.005
+    feet_clearance_max = 0.03
+    # minimum safe separation [m] for the feet/knee/foot-knee proximity penalties.
+    min_feet_distance = 0.05
+    min_knee_distance = 0.05
+    min_foot_knee_distance = 0.05

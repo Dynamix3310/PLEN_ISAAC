@@ -8,11 +8,14 @@
 **/*.dmp
 **/.thumbs
 
-# No USD files allowed in the repo
+# No USD files allowed in the repo -- regenerate locally via scripts/tools/convert_urdf.py
 **/*.usd
 **/*.usda
 **/*.usdc
 **/*.usdz
+# ...including the converter's small metadata sidecar files (config.yaml, .asset_hash), so the
+# whole output directory stays fully regenerable rather than partially tracked.
+source/PLEN_ISSAC/usd/
 
 # Python
 .DS_Store

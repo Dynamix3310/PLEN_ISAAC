@@ -13,7 +13,7 @@ from . import agents
 
 
 gym.register(
-    id="Template-Plen-Issac-Direct-v0",
+    id="PLEN-Flat-Direct-v0",
     entry_point=f"{__name__}.plen_issac_env:PlenIssacEnv",
     disable_env_checker=True,
     kwargs={
