@@ -226,3 +226,67 @@ python scripts/rsl_rl/train.py --task PLEN-Flat-Direct-v0 --headless \
   --num_envs 4096 --max_iterations <N> --device cuda
 ```
 
+---
+
+## Phase 6 stage-1 findings (2026-07-10/11) — balance ACHIEVED after finding the real root cause
+
+Four 300-iter validation runs. v1–v3 all plateaued at mean episode length ~45–50 steps (~0.5 s);
+v4 reached **~1820/2000 steps (18 s of the 20 s cap), mean reward +34** — the robot balances under
+full stage-1 DR and pushes. The journey matters more than the destination here:
+
+### The decisive diagnostic: zero-action baselines
+
+A trained policy that plateaus at ~45 steps means nothing until compared to *doing nothing*:
+zero-action **inside the real training env** (DR active) survived ~49 steps — every "plateau" was
+just the do-nothing ceiling; the policy had learned that actions can't help. Without DR the fall
+was ~62 steps, **100% pitch-direction, deterministic** — yet constant ankle/hip leans up to
+±0.10 rad (well past the 3° backlash deadband) changed neither timing nor direction. That ruled
+out posture/COM entirely and pointed at the actuation path itself.
+
+### Root cause: damping gain saturated the effort cap (`assets/plen.py`)
+
+Leg actuators were Kp=20, **Kd=0.6**, effort cap 0.18 Nm. At routine settling speeds
+(qdot > 0.3 rad/s), Kd·qdot alone exceeds the cap — the servo becomes a bang-bang 0.18 Nm torque
+source with **zero** remaining budget for position holding (cap/Kp = 9 mrad of position authority).
+A per-step trace showed joints wandering 0.15–0.27 rad off target while the robot slowly sank and
+pitched over backward. Empirical sweep (zero action, no DR, 64 envs, 8 s): kd=0.6 → 64/64 fall at
+~62 steps; **kd=0.05 → 64/64 still standing** (kd=0.1 also works; kd=0.2 marginal). Fixed:
+damping 0.6 → **0.05**. After the fix, zero-action under full stage-1 DR survives >12 s in 255/256
+envs (the one fall was roll-axis — the truly unactuated direction).
+
+**Lesson (general):** for effort-limited servos, sanity-check `Kd·(typical qdot)` and
+`Kp·(typical error)` against `effort_limit_sim` *before* blaming rewards or exploration. And when
+RL plateaus, always measure the zero-action baseline in the same env — if the policy doesn't beat
+it, the plant (not the reward) is usually the problem.
+
+### Secondary fixes that were real but not sufficient (commit 5567c6f)
+
+- **Proximity penalties had a 1 m decay length** (`exp(margin − d)` with d in meters) — at PLEN
+  scale they sat at ~97% of full penalty in every reachable pose (~−0.076/step, three terms
+  combined), making survival net-negative (~−0.1/step): longer episodes scored *worse*. New
+  `proximity_decay_len = 0.01` m confines them to real near-misses.
+- **Termination cliff −200 → −50**: at −200 the one-time penalty was ~40× the discounted alive
+  return (γ=0.99), drowning all dense shaping.
+- **Exploration scale**: `action_scale` 0.5 → 0.15 rad, `init_noise_std` 1.0 → 0.5 (±28°/step of
+  joint jitter never let a "hold still" trajectory exist in the rollouts).
+- **`lin_vel_tracking` coefficient 1000 → 250**: the paper's exp(−1000·err²) had measurably-zero
+  contribution in every run since Phase 3; at 250 it finally produces gradient (0.87 of max 1.5
+  by v4's end).
+- **COM DR ±0.05 → ±0.01 m** (commit baaeb99): the one Table-IV term the earlier stage-1
+  scale-down (18729d9) missed — ±5 cm of torso-COM shift on a 0.16 m robot made episodes
+  unbalanceable from spawn.
+
+### Open items carried to stage 2
+
+- **`feet_distance` margin (0.05 m) looks oversized for PLEN**: by v4's end it's the dominant
+  negative term (−1.87 of a possible −2/s) — the policy stands with foot origins right at ~5 cm.
+  Measure the default-pose foot-origin distance and set the margin below it (or accept the
+  constant bias knowingly).
+- Late-run episode length oscillates 1400–1950 (not fully saturated): fine for stage 1, watch in
+  stage 2.
+- Stage-2 ramp-ups per the original plan: RND weight → ~2.0, DR back toward paper values (incl.
+  COM), wider velocity commands, termination cliff back toward −200, possibly lower `rew_alive`.
+- The MG90S proxy's 3° backlash deadband + EMA(0.8) filter strongly low-pass the *per-step*
+  exploration noise (≈0.9°/step reaches the plant vs the 3° deadband). Didn't block stage-1
+  balance (sustained offsets pass through), but keep in mind if stage-2 gait learning stalls.
+

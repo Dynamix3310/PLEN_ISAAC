@@ -142,7 +142,14 @@ Apply this inside every phase that launches Isaac Sim (0, 1, 2, 3, 4, 5a, 6, 7, 
 
 ---
 
-## Phase 6 — RND + PPO teacher training (stage 1) — ⬅ NEXT, NOT STARTED
+## Phase 6 — RND + PPO teacher training — ⬅ IN PROGRESS: stage-1 balance ACHIEVED (2026-07-11)
+
+> **Status**: after fixing the robot mass model (d406b5e), reward/exploration scales (5567c6f) and
+> — the decisive one — the leg-servo damping saturating the effort cap (baaeb99), a 300-iter run
+> reaches ~1820/2000 mean episode length (18 s standing under stage-1 DR + pushes, reward +34).
+> See `NOTES_INSTALL.md` → "Phase 6 stage-1 findings" for the full debugging chain and open items.
+> Next: stage-2 — reintroduce RND, ramp DR back toward Table IV, widen velocity commands, and run
+> the full-length teacher training.
 
 **Goal**: Train the privileged-observation teacher with PPO + RND intrinsic reward.
 
