@@ -66,7 +66,10 @@ class EventCfg:
         mode="reset",
         params={
             "asset_cfg": SceneEntityCfg("robot", body_names="torso"),
-            "com_range": {"x": (-0.05, 0.05), "y": (-0.05, 0.05), "z": (-0.05, 0.05)},
+            # Stage-1: scaled down from the paper's (+-0.05) like mass/push were in 18729d9 (this
+            # term was missed then): +-5 cm of torso-COM shift on a 0.16 m robot makes many
+            # episodes unbalanceable from spawn. Ramp back up for stage-2 robustness.
+            "com_range": {"x": (-0.01, 0.01), "y": (-0.01, 0.01), "z": (-0.01, 0.01)},
         },
     )
 

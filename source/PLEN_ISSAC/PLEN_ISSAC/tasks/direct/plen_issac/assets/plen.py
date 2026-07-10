@@ -53,7 +53,13 @@ PLEN_LEG_ACTUATOR_CFG = ImplicitActuatorCfg(
     effort_limit_sim=0.18,
     velocity_limit_sim=10.5,
     stiffness=20.0,
-    damping=0.6,
+    # damping was 0.6, which saturated the 0.18 Nm effort cap on velocity alone (Kd*qdot > cap for
+    # qdot > 0.3 rad/s -- routine during post-spawn settling), turning the servo into a bang-bang
+    # torque source that could not hold even the zero pose: zero-action survival was ~62 steps,
+    # identical to every trained-policy plateau. Empirical sweep 2026-07-11: kd=0.05 (and 0.1)
+    # stands indefinitely (64/64 envs > 8 s); kd=0.6 falls 64/64. cap/Kd now allows ~3.6 rad/s of
+    # damped joint speed before saturation.
+    damping=0.05,
 )
 
 # 6 arm joints -- locked at a fixed default pose via high stiffness rather than converted to
