@@ -95,8 +95,11 @@ class EventCfg:
         interval_range_s=(2.0, 5.0),
         params={
             "asset_cfg": SceneEntityCfg("robot", body_names="torso"),
-            "force_range": (-0.15, 0.15),
-            "torque_range": (-0.005, 0.005),
+            # Restored to the original magnitudes (were halved to 0.15/0.005 for stage-1) after
+            # validation-4 achieved 18 s standing under the halved pushes -- first DR ramp-up step
+            # toward stage 2 (user-requested 2026-07-11).
+            "force_range": (-0.3, 0.3),
+            "torque_range": (-0.01, 0.01),
         },
     )
 
