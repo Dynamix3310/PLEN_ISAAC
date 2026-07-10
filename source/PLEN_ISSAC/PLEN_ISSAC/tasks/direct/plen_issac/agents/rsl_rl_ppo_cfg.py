@@ -49,7 +49,10 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
 
     # -- asymmetric actor-critic: actor = 60-dim proprio, critic = 112-dim privileged
     policy = RslRlPpoActorCriticCfg(
-        init_noise_std=1.0,
+        # 0.5 (was 1.0): with action_scale now 0.15 rad, std=1.0 in action units would still jerk
+        # every joint ~±8.6° per step; 0.5 keeps early exploration within ~±4° of the standing pose
+        # so "hold still and survive" trajectories actually occur in the rollout distribution.
+        init_noise_std=0.5,
         actor_obs_normalization=True,
         critic_obs_normalization=True,
         actor_hidden_dims=[512, 256, 128],

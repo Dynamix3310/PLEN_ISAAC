@@ -277,7 +277,7 @@ class PlenIssacEnv(DirectRLEnv):
 
         # -- velocity tracking --
         lin_vel_err = torch.sum(torch.square(lin_vel_b[:, :2] - self._commands[:, :2]), dim=1)
-        r_lin_vel_tracking = torch.exp(-1000.0 * lin_vel_err) * cfg.rew_lin_vel_tracking * dt
+        r_lin_vel_tracking = torch.exp(-250.0 * lin_vel_err) * cfg.rew_lin_vel_tracking * dt
         ang_vel_err = torch.square(ang_vel_b[:, 2] - self._commands[:, 2])
         r_ang_vel_tracking = torch.exp(-50.0 * ang_vel_err) * cfg.rew_ang_vel_tracking * dt
 
@@ -319,9 +319,9 @@ class PlenIssacEnv(DirectRLEnv):
             torch.sum(feet_slip * is_stance.float(), dim=1) * cfg.rew_stance_feet_slip * dt
         )
 
-        # -- proximity penalties (corrected direction; see cfg for reasoning) --
+        # -- proximity penalties (corrected direction + PLEN-scale decay length; see cfg) --
         def proximity_violation(dist: torch.Tensor, margin: float) -> torch.Tensor:
-            return torch.exp(torch.clamp(margin - dist, max=0.0))
+            return torch.exp(torch.clamp(margin - dist, max=0.0) / cfg.proximity_decay_len)
 
         l_foot_pos, r_foot_pos = feet_pos_w[:, 0, :], feet_pos_w[:, 1, :]
         feet_dist = torch.norm(l_foot_pos - r_foot_pos, dim=-1)

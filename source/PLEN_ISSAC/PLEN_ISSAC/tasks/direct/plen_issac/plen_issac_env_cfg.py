@@ -175,7 +175,11 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     system_delay_max_steps = 10
 
     # action processing
-    action_scale = 0.5  # [rad], scales raw policy output before adding to default joint pos
+    action_scale = 0.15  # [rad], scales raw policy output before adding to default joint pos.
+    # Was 0.5: with init_noise_std=1.0 that meant exploration randomly offset every leg joint by
+    # ~±0.5 rad (±28°) per 100 Hz step -- so violent the policy never saw a "hold still and survive"
+    # trajectory (trained survival ~0.5 s never beat the no-policy passive stand_check's 0.65-0.88 s).
+    # 0.15 rad (~8.6°) of authority is plenty for balance corrections; revisit for stage-2 gait.
     # EMA low-pass filter on the PD target, applied every physics substep (1000 Hz) per paper eq. 1:
     # q_cmd(t) = ema_alpha * q_cmd(t-1) + (1 - ema_alpha) * a(t).
     ema_alpha = 0.8
@@ -206,7 +210,10 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # pre-scaling reward weights by dt, which the paper explicitly says it builds on). Termination
     # is NOT dt-scaled (a one-time penalty, not a rate).
     ##
-    rew_lin_vel_tracking = 1.5  # exp(-1000*(v_xy-v_xy_cmd)^2) -- sharp; sanity-check in Phase 6, see note
+    rew_lin_vel_tracking = 1.5  # exp(-250*(v_xy-v_xy_cmd)^2). The paper's coefficient 1000 needs
+    # tracking error < ~0.03 m/s before ANY gradient appears -- measured contribution was ~0 through
+    # every run to date (flagged since Phase 3). 250 (sigma ~0.06 m/s) matches the tiny ±0.05 m/s
+    # stage-1 command range; retighten toward 1000 if stage-2 tracking gets precise.
     rew_ang_vel_tracking = 1.0  # exp(-50*(wz-wz_cmd)^2)
     rew_base_rotation = -5.0  # g_x,y^2 (projected gravity xy)
     rew_base_height = -0.2  # (min(hz-h_target,0))^2
@@ -234,7 +241,10 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     rew_action_smoothness = -0.01  # (a_t - 2a_{t-1} + a_{t-2})^2 -- paper's table has a typo-looking
     # "- 2a_{t-1} - a_{t-2}" (should be the standard 2nd-order-difference "+"); implemented as the
     # standard finite-difference form, per Katayama's own eq. reference to the well-known pattern.
-    rew_termination = -200.0  # 1_termination -- NOT dt-scaled
+    rew_termination = -50.0  # 1_termination -- NOT dt-scaled. Softened from the paper's -200 for
+    # stage-1: at -200 the one-time cliff was ~40x the discounted alive return (gamma=0.99 =>
+    # ~100-step horizon x 0.05/step), so the dense shaping terms couldn't steer the value landscape
+    # (both 300-iter validations plateaued at ~50 steps). Restore toward -200 once balance is learned.
     # Stage-1 (learn-to-balance) additions, NOT in the paper's Table III:
     rew_alive = 5.0  # +5/s while upright -- the only dense POSITIVE signal, so staying up is an
     # active objective instead of merely avoiding the -200 cliff (fixes the "freeze" failure mode
@@ -252,3 +262,10 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     min_feet_distance = 0.05
     min_knee_distance = 0.05
     min_foot_knee_distance = 0.05
+    # decay length [m] for those penalties: penalty = exp(min(margin - d, 0) / decay_len). Without
+    # this (implicitly 1.0 m) the exp barely decays at PLEN scale -- feet are ~8 cm apart in the
+    # default stance, so all three terms sat at ~97% of full penalty in EVERY reachable pose
+    # (~-0.076/step combined, an unavoidable constant that made standing net-negative vs. the
+    # +0.05/step alive bonus: longer survival scored WORSE). 0.01 m confines the penalty to within
+    # ~2-3 cm of an actual violation, where its gradient is meaningful.
+    proximity_decay_len = 0.01
