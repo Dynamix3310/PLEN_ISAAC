@@ -8,14 +8,15 @@
 **/*.dmp
 **/.thumbs
 
-# No USD files allowed in the repo -- regenerate locally via scripts/tools/convert_urdf.py
+# No stray USD files in the repo...
 **/*.usd
 **/*.usda
 **/*.usdc
 **/*.usdz
-# ...including the converter's small metadata sidecar files (config.yaml, .asset_hash), so the
-# whole output directory stays fully regenerable rather than partially tracked.
-source/PLEN_ISSAC/usd/
+# ...EXCEPT the converted PLEN robot USD (5.9 MB), committed per user decision 2026-07-10 so a
+# fresh clone trains without re-running scripts/tools/convert_urdf.py. Re-run the converter and
+# re-commit whenever the URDF geometry/mass changes.
+!source/PLEN_ISSAC/usd/**
 
 # Python
 .DS_Store
