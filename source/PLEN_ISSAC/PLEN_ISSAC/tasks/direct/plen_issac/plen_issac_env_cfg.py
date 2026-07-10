@@ -231,9 +231,9 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # standard finite-difference form, per Katayama's own eq. reference to the well-known pattern.
     rew_termination = -200.0  # 1_termination -- NOT dt-scaled
 
-    # target standing height [m] for the "base height" reward -- same placeholder value as
-    # init_state.pos z in assets/plen.py (not measured from the mesh; see Phase 2 notes).
-    base_height_target = 0.20
+    # target standing height [m] for the "base height" reward -- matches the measured zero-pose
+    # standing height (feet on ground), same as init_state.pos z in assets/plen.py.
+    base_height_target = 0.16
     # swing-foot clearance range [m] above ground for the "feet clearance" reward -- placeholder,
     # tune once Phase 6 shows what gait height is actually achievable.
     feet_clearance_min = 0.005

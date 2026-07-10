@@ -97,10 +97,11 @@ PLEN_CFG = ArticulationCfg(
         ),
     ),
     init_state=ArticulationCfg.InitialStateCfg(
-        # placeholder standing height -- PLEN2-class robots are ~20cm tall; not measured from the
-        # actual mesh/FK chain, so verify/adjust from the first Phase 2 video check (robot should
-        # neither float above nor clip into the ground plane at reset).
-        pos=(0.0, 0.0, 0.20),
+        # standing height measured from the FK chain (height_probe): at zero pose the lowest foot
+        # link sits ~0.043 m above ground when the base is at 0.20, i.e. the robot spawned 4 cm too
+        # high and free-fell before toppling. 0.16 puts the feet ~on the ground at reset (tiny
+        # clearance to avoid mesh penetration).
+        pos=(0.0, 0.0, 0.16),
         joint_pos={
             # zero pose for all 18 joints -- confirmed within each joint's URDF limits.
             ".*": 0.0,

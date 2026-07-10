@@ -61,9 +61,12 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
         clip_param=0.2,
-        entropy_coef=0.0,  # DIAGNOSTIC (was 0.005): run-1 noise_std GREW 1.0->2.22 (policy never
-        # converged, robot fell at ~1.2s of 20s). Zeroing the entropy bonus lets noise_std shrink so
-        # the policy can settle onto the stable standing pose. Restore a small value once it converges.
+        entropy_coef=0.005,  # standard exploration bonus. Run-1's noise_std blow-up (1.0->2.22,
+        # never converged) was diagnosed live as "over-exploration" and countered by zeroing this --
+        # but the real root cause was the BROKEN mass model (phantom 1kg base_footprint + 40g leg
+        # placeholders made a 1.5kg top-heavy robot the 0.18Nm servos could never balance, so reward
+        # was always deep-negative and PPO had no gradient toward standing). With mass corrected to
+        # 0.36kg, restore normal exploration so the policy can actually discover a balancing action.
         num_learning_epochs=5,
         num_mini_batches=4,
         learning_rate=1.0e-3,
@@ -76,11 +79,11 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         # weight is per-second (internally *= step_dt). Normalizing both the RND state and reward
         # keeps `weight` interpretable across the env's changing obs/reward scales.
         rnd_cfg=RslRlRndCfg(
-            # DIAGNOSTIC (was 2.0): RND rewards NOVEL states -- early on, novelty = new ways to FALL,
-            # so it fought the "don't fall" signal and helped inflate noise_std in run-1. Disabled
-            # (weight 0) to test whether the policy converges to standing without it. The paper's RND
-            # is for escaping the *stand-still* optimum once the robot can already stand -- so the
-            # plan is to reintroduce it (with a decay schedule) only AFTER standing is learned.
+            # STAGE 1 (was 2.0): kept OFF for the learn-to-balance stage. RND rewards NOVEL states, and
+            # early on novelty = new ways to FALL -- it fights the "don't fall" signal before the robot
+            # can stand. The paper's RND is for escaping the *stand-still* optimum, which only exists
+            # once the robot can already balance. Reintroduce it (with a decay schedule) in stage 2,
+            # after the 300-iter validation confirms survival time is climbing under the corrected mass.
             weight=0.0,
             state_normalization=True,
             reward_normalization=True,
