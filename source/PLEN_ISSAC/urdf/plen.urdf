@@ -596,7 +596,19 @@
   </gazebo>
   <!-- Robot description -->
   <!-- Links -->
-  <link name="base_footprint"/>
+  <!-- base_footprint is a virtual ground-projection root frame (physically massless). It has no
+       inertial in the source URDF, which makes Isaac Sim's URDF->USD converter inject a DEFAULT
+       1.0 kg mass here -- 2/3 of the whole robot, sitting at torso height, making the ~0.5 kg robot
+       hopelessly top-heavy (collapses in ~0.16 s under zero action; verified via stand_check.py).
+       We give it a negligible 1 g inertial so the converter uses this instead of the 1 kg default.
+       The real base inertia comes from `torso` (fixed-jointed here). -->
+  <link name="base_footprint">
+    <inertial>
+      <origin rpy="0 0 0" xyz="0 0 0"/>
+      <mass value="0.001"/>
+      <inertia ixx="1e-6" ixy="0" ixz="0" iyy="1e-6" iyz="0" izz="1e-6"/>
+    </inertial>
+  </link>
   <link name="torso">
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
@@ -614,10 +626,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.043968"/>
+      <mass value="0.04021"/>
       <origin rpy="0 0 0" xyz="0.0 0 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="2.80296e-05" ixy="0" ixz="0" iyx="0" iyy="2.80296e-05" iyz="0" izx="0" izy="0" izz="1.5861456e-05"/>
+      <inertia ixx="2.56339e-05" ixy="0" ixz="0" iyx="0" iyy="2.56339e-05" iyz="0" izx="0" izy="0" izz="1.45058e-05"/>
     </inertial>
   </link>
   <!-- m to mm -->
@@ -638,10 +650,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.064"/>
+      <mass value="0.07"/>
       <origin rpy="0 0 0" xyz="0.0075 0 0.0115"/>
       <!-- Inertial Axes -->
-      <inertia ixx="1.1930666666666667e-05" ixy="0" ixz="0" iyx="0" iyy="1.1930666666666667e-05" iyz="0" izx="0" izy="0" izz="1.4517333333333334e-05"/>
+      <inertia ixx="1.30492e-05" ixy="0" ixz="0" iyx="0" iyy="1.30492e-05" iyz="0" izx="0" izy="0" izz="1.58783e-05"/>
     </inertial>
   </link>
   <link name="head">
@@ -661,10 +673,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.01"/>
+      <mass value="0.01906"/>
       <origin rpy="0 0 0" xyz="0.0 0 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="2.666666666666667e-06" ixy="0" ixz="0" iyx="0" iyy="2.666666666666667e-06" iyz="0" izx="0" izy="0" izz="2.666666666666667e-06"/>
+      <inertia ixx="5.08267e-06" ixy="0" ixz="0" iyx="0" iyy="5.08267e-06" iyz="0" izx="0" izy="0" izz="5.08267e-06"/>
     </inertial>
   </link>
   <link name="rt_servo">
@@ -684,10 +696,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.012"/>
+      <mass value="0.0136"/>
       <origin rpy="0 0 0" xyz="0 0.00625 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="7.69e-07" ixy="0" ixz="0" iyx="0" iyy="7.69e-07" iyz="0" izx="0" izy="0" izz="7.69e-07"/>
+      <inertia ixx="8.71533e-07" ixy="0" ixz="0" iyx="0" iyy="8.71533e-07" iyz="0" izx="0" izy="0" izz="8.71533e-07"/>
     </inertial>
   </link>
   <link name="lt_servo">
@@ -707,10 +719,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.012"/>
+      <mass value="0.0136"/>
       <origin rpy="0 0 0" xyz="0 0.00625 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="7.69e-07" ixy="0" ixz="0" iyx="0" iyy="7.69e-07" iyz="0" izx="0" izy="0" izz="7.69e-07"/>
+      <inertia ixx="8.71533e-07" ixy="0" ixz="0" iyx="0" iyy="8.71533e-07" iyz="0" izx="0" izy="0" izz="8.71533e-07"/>
     </inertial>
   </link>
   <link name="rb_servo">
@@ -730,10 +742,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.012"/>
+      <mass value="0.0136"/>
       <origin rpy="0 0 0" xyz="0 0.00625 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="7.69e-07" ixy="0" ixz="0" iyx="0" iyy="7.69e-07" iyz="0" izx="0" izy="0" izz="7.69e-07"/>
+      <inertia ixx="8.71533e-07" ixy="0" ixz="0" iyx="0" iyy="8.71533e-07" iyz="0" izx="0" izy="0" izz="8.71533e-07"/>
     </inertial>
   </link>
   <link name="lb_servo">
@@ -753,10 +765,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.012"/>
+      <mass value="0.0136"/>
       <origin rpy="0 0 0" xyz="0 0.00625 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="7.69e-07" ixy="0" ixz="0" iyx="0" iyy="7.69e-07" iyz="0" izx="0" izy="0" izz="7.69e-07"/>
+      <inertia ixx="8.71533e-07" ixy="0" ixz="0" iyx="0" iyy="8.71533e-07" iyz="0" izx="0" izy="0" izz="8.71533e-07"/>
     </inertial>
   </link>
   <link name="r_shoulder">
@@ -776,10 +788,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.002954"/>
+      <mass value="0.00269"/>
       <origin rpy="0 0 0" xyz="0 0 0.0125"/>
       <!-- Inertial Axes -->
-      <inertia ixx="2.3361216666666666e-07" ixy="0" ixz="0" iyx="0" iyy="2.3361216666666666e-07" iyz="0" izx="0" izy="0" izz="3.813121666666667e-07"/>
+      <inertia ixx="2.12734e-07" ixy="0" ixz="0" iyx="0" iyy="2.12734e-07" iyz="0" izx="0" izy="0" izz="3.47234e-07"/>
     </inertial>
   </link>
   <link name="rs_servo">
@@ -799,10 +811,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.012"/>
+      <mass value="0.0136"/>
       <origin rpy="0 0 0" xyz="0 0.00625 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="7.69e-07" ixy="0" ixz="0" iyx="0" iyy="7.69e-07" iyz="0" izx="0" izy="0" izz="7.69e-07"/>
+      <inertia ixx="8.71533e-07" ixy="0" ixz="0" iyx="0" iyy="8.71533e-07" iyz="0" izx="0" izy="0" izz="8.71533e-07"/>
     </inertial>
   </link>
   <link name="r_arm">
@@ -822,10 +834,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.005091"/>
+      <mass value="0.00445"/>
       <origin rpy="0 0 0" xyz="0 0 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="1.15608125e-06" ixy="0" ixz="0" iyx="0" iyy="1.15608125e-06" iyz="0" izx="0" izy="0" izz="6.151625000000001e-07"/>
+      <inertia ixx="1.01052e-06" ixy="0" ixz="0" iyx="0" iyy="1.01052e-06" iyz="0" izx="0" izy="0" izz="5.37708e-07"/>
     </inertial>
   </link>
   <link name="re_servo">
@@ -845,10 +857,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.012"/>
+      <mass value="0.0136"/>
       <origin rpy="0 0 0" xyz="0 0.00625 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="7.69e-07" ixy="0" ixz="0" iyx="0" iyy="7.69e-07" iyz="0" izx="0" izy="0" izz="7.69e-07"/>
+      <inertia ixx="8.71533e-07" ixy="0" ixz="0" iyx="0" iyy="8.71533e-07" iyz="0" izx="0" izy="0" izz="8.71533e-07"/>
     </inertial>
   </link>
   <link name="r_elbow">
@@ -868,10 +880,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.0030459999999999997"/>
+      <mass value="0.00306"/>
       <origin rpy="0 0 0" xyz="-0.00675 0 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="2.347958333333333e-07" ixy="0" ixz="0" iyx="0" iyy="2.347958333333333e-07" iyz="0" izx="0" izy="0" izz="4.784758333333334e-07"/>
+      <inertia ixx="2.35875e-07" ixy="0" ixz="0" iyx="0" iyy="2.35875e-07" iyz="0" izx="0" izy="0" izz="4.80675e-07"/>
     </inertial>
   </link>
   <link name="r_hand">
@@ -891,10 +903,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.008305"/>
+      <mass value="0.00884"/>
       <origin rpy="0 0 0" xyz="0 0 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="1.0976441666666666e-06" ixy="0" ixz="0" iyx="0" iyy="1.0976441666666666e-06" iyz="0" izx="0" izy="0" izz="1.0498904166666667e-06"/>
+      <inertia ixx="1.16835e-06" ixy="0" ixz="0" iyx="0" iyy="1.16835e-06" iyz="0" izx="0" izy="0" izz="1.11752e-06"/>
     </inertial>
   </link>
   <link name="l_shoulder">
@@ -914,10 +926,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.002954"/>
+      <mass value="0.00269"/>
       <origin rpy="0 0 0" xyz="0 0 0.0125"/>
       <!-- Inertial Axes -->
-      <inertia ixx="2.3361216666666666e-07" ixy="0" ixz="0" iyx="0" iyy="2.3361216666666666e-07" iyz="0" izx="0" izy="0" izz="3.813121666666667e-07"/>
+      <inertia ixx="2.12734e-07" ixy="0" ixz="0" iyx="0" iyy="2.12734e-07" iyz="0" izx="0" izy="0" izz="3.47234e-07"/>
     </inertial>
   </link>
   <link name="ls_servo">
@@ -937,10 +949,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.012"/>
+      <mass value="0.0136"/>
       <origin rpy="0 0 0" xyz="0 0.00625 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="7.69e-07" ixy="0" ixz="0" iyx="0" iyy="7.69e-07" iyz="0" izx="0" izy="0" izz="7.69e-07"/>
+      <inertia ixx="8.71533e-07" ixy="0" ixz="0" iyx="0" iyy="8.71533e-07" iyz="0" izx="0" izy="0" izz="8.71533e-07"/>
     </inertial>
   </link>
   <link name="l_arm">
@@ -960,10 +972,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.005091"/>
+      <mass value="0.00445"/>
       <origin rpy="0 0 0" xyz="0 0 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="1.15608125e-06" ixy="0" ixz="0" iyx="0" iyy="1.15608125e-06" iyz="0" izx="0" izy="0" izz="6.151625000000001e-07"/>
+      <inertia ixx="1.01052e-06" ixy="0" ixz="0" iyx="0" iyy="1.01052e-06" iyz="0" izx="0" izy="0" izz="5.37708e-07"/>
     </inertial>
   </link>
   <link name="le_servo">
@@ -983,10 +995,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.012"/>
+      <mass value="0.0136"/>
       <origin rpy="0 0 0" xyz="0 0.00625 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="7.69e-07" ixy="0" ixz="0" iyx="0" iyy="7.69e-07" iyz="0" izx="0" izy="0" izz="7.69e-07"/>
+      <inertia ixx="8.71533e-07" ixy="0" ixz="0" iyx="0" iyy="8.71533e-07" iyz="0" izx="0" izy="0" izz="8.71533e-07"/>
     </inertial>
   </link>
   <link name="l_elbow">
@@ -1006,10 +1018,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.0030459999999999997"/>
+      <mass value="0.00306"/>
       <origin rpy="0 0 0" xyz="-0.00675 0 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="2.347958333333333e-07" ixy="0" ixz="0" iyx="0" iyy="2.347958333333333e-07" iyz="0" izx="0" izy="0" izz="4.784758333333334e-07"/>
+      <inertia ixx="2.35875e-07" ixy="0" ixz="0" iyx="0" iyy="2.35875e-07" iyz="0" izx="0" izy="0" izz="4.80675e-07"/>
     </inertial>
   </link>
   <link name="l_hand">
@@ -1029,10 +1041,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.008305"/>
+      <mass value="0.00884"/>
       <origin rpy="0 0 0" xyz="0 0 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="1.0976441666666666e-06" ixy="0" ixz="0" iyx="0" iyy="1.0976441666666666e-06" iyz="0" izx="0" izy="0" izz="1.0498904166666667e-06"/>
+      <inertia ixx="1.16835e-06" ixy="0" ixz="0" iyx="0" iyy="1.16835e-06" iyz="0" izx="0" izy="0" izz="1.11752e-06"/>
     </inertial>
   </link>
   <link name="r_hip">
@@ -1052,10 +1064,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.002568"/>
+      <mass value="0.00267"/>
       <origin rpy="0 0 0" xyz="0 0 -0.009"/>
       <!-- Inertial Axes -->
-      <inertia ixx="2.0308600000000002e-07" ixy="0" ixz="0" iyx="0" iyy="2.0308600000000002e-07" iyz="0" izx="0" izy="0" izz="3.959e-07"/>
+      <inertia ixx="2.11153e-07" ixy="0" ixz="0" iyx="0" iyy="2.11153e-07" iyz="0" izx="0" izy="0" izz="4.11625e-07"/>
     </inertial>
   </link>
   <link name="r_thigh">
@@ -1075,10 +1087,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.04"/>
+      <mass value="0.00683"/>
       <origin rpy="0 0 0" xyz="-0.007 0 0.007"/>
       <!-- Inertial Axes -->
-      <inertia ixx="5.226666666666667e-06" ixy="0" ixz="0" iyx="0" iyy="5.226666666666667e-06" iyz="0" izx="0" izy="0" izz="5.226666666666667e-06"/>
+      <inertia ixx="8.92453e-07" ixy="0" ixz="0" iyx="0" iyy="8.92453e-07" iyz="0" izx="0" izy="0" izz="8.92453e-07"/>
     </inertial>
   </link>
   <!-- og mass: 21.617-->
@@ -1099,10 +1111,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.005004"/>
+      <mass value="0.00522"/>
       <origin rpy="0 0 0" xyz="0.0175 -0.015 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="8.4234e-07" ixy="0" ixz="0" iyx="0" iyy="8.4234e-07" iyz="0" izx="0" izy="0" izz="9.774479999999998e-07"/>
+      <inertia ixx="8.787e-07" ixy="0" ixz="0" iyx="0" iyy="8.787e-07" iyz="0" izx="0" izy="0" izz="1.01964e-06"/>
     </inertial>
   </link>
   <link name="r_knee_servo">
@@ -1122,10 +1134,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.012"/>
+      <mass value="0.0136"/>
       <origin rpy="0 0 0" xyz="0 0.00625 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="7.69e-07" ixy="0" ixz="0" iyx="0" iyy="7.69e-07" iyz="0" izx="0" izy="0" izz="7.69e-07"/>
+      <inertia ixx="8.71533e-07" ixy="0" ixz="0" iyx="0" iyy="8.71533e-07" iyz="0" izx="0" izy="0" izz="8.71533e-07"/>
     </inertial>
   </link>
   <link name="r_shin">
@@ -1145,10 +1157,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.006965"/>
+      <mass value="0.0065"/>
       <origin rpy="0 0 0" xyz="0.018 0 0.004"/>
       <!-- Inertial Axes -->
-      <inertia ixx="1.4823841666666667e-06" ixy="0" ixz="0" iyx="0" iyy="1.4823841666666667e-06" iyz="0" izx="0" izy="0" izz="2.104010416666667e-06"/>
+      <inertia ixx="1.38342e-06" ixy="0" ixz="0" iyx="0" iyy="1.38342e-06" iyz="0" izx="0" izy="0" izz="1.96354e-06"/>
     </inertial>
   </link>
   <link name="r_ankle">
@@ -1168,10 +1180,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.04"/>
+      <mass value="0.00152"/>
       <origin rpy="0 0 0" xyz="0.007 -0.007 -0.014"/>
       <!-- Inertial Axes -->
-      <inertia ixx="5.226666666666667e-06" ixy="0" ixz="0" iyx="0" iyy="5.226666666666667e-06" iyz="0" izx="0" izy="0" izz="5.226666666666667e-06"/>
+      <inertia ixx="1.98613e-07" ixy="0" ixz="0" iyx="0" iyy="1.98613e-07" iyz="0" izx="0" izy="0" izz="1.98613e-07"/>
     </inertial>
   </link>
   <link name="r_foot">
@@ -1191,10 +1203,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.015"/>
+      <mass value="0.00157"/>
       <origin rpy="0 0 0" xyz="-0.00925 0 -0.009"/>
       <!-- Inertial Axes -->
-      <inertia ixx="2.12125e-06" ixy="0" ixz="0" iyx="0" iyy="2.12125e-06" iyz="0" izx="0" izy="0" izz="7.041574611249999e-06"/>
+      <inertia ixx="2.22024e-07" ixy="0" ixz="0" iyx="0" iyy="2.22024e-07" iyz="0" izx="0" izy="0" izz="7.37018e-07"/>
     </inertial>
   </link>
   <link name="rfs_link">
@@ -1205,8 +1217,8 @@
          ImuCfg, wired in Phase 2) -->
     <inertial>
       <origin rpy="0 0 0" xyz="0 0 0"/>
-      <mass value="0.002"/>
-      <inertia ixx="6.594e-07" ixy="0.0" ixz="0.0" iyy="2.809e-07" iyz="0.0" izz="9.391e-07"/>
+      <mass value="0.00149"/>
+      <inertia ixx="4.91253e-07" ixy="0" ixz="0" iyy="2.0927e-07" iyz="0" izz="6.9963e-07"/>
     </inertial>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
@@ -1241,10 +1253,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.002568"/>
+      <mass value="0.00267"/>
       <origin rpy="0 0 0" xyz="0 0 -0.009"/>
       <!-- Inertial Axes -->
-      <inertia ixx="2.0308600000000002e-07" ixy="0" ixz="0" iyx="0" iyy="2.0308600000000002e-07" iyz="0" izx="0" izy="0" izz="3.959e-07"/>
+      <inertia ixx="2.11153e-07" ixy="0" ixz="0" iyx="0" iyy="2.11153e-07" iyz="0" izx="0" izy="0" izz="4.11625e-07"/>
     </inertial>
   </link>
   <link name="l_thigh">
@@ -1264,10 +1276,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.04"/>
+      <mass value="0.00683"/>
       <origin rpy="0 0 0" xyz="-0.014 -0.007 -0.007"/>
       <!-- Inertial Axes -->
-      <inertia ixx="5.226666666666667e-06" ixy="0" ixz="0" iyx="0" iyy="5.226666666666667e-06" iyz="0" izx="0" izy="0" izz="5.226666666666667e-06"/>
+      <inertia ixx="8.92453e-07" ixy="0" ixz="0" iyx="0" iyy="8.92453e-07" iyz="0" izx="0" izy="0" izz="8.92453e-07"/>
     </inertial>
   </link>
   <link name="l_knee">
@@ -1287,10 +1299,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.005004"/>
+      <mass value="0.00522"/>
       <origin rpy="0 0 0" xyz="0.0175 -0.001 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="8.4234e-07" ixy="0" ixz="0" iyx="0" iyy="8.4234e-07" iyz="0" izx="0" izy="0" izz="9.774479999999998e-07"/>
+      <inertia ixx="8.787e-07" ixy="0" ixz="0" iyx="0" iyy="8.787e-07" iyz="0" izx="0" izy="0" izz="1.01964e-06"/>
     </inertial>
   </link>
   <link name="l_knee_servo">
@@ -1310,10 +1322,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.012"/>
+      <mass value="0.0136"/>
       <origin rpy="0 0 0" xyz="0 0.00625 0.0"/>
       <!-- Inertial Axes -->
-      <inertia ixx="7.69e-07" ixy="0" ixz="0" iyx="0" iyy="7.69e-07" iyz="0" izx="0" izy="0" izz="7.69e-07"/>
+      <inertia ixx="8.71533e-07" ixy="0" ixz="0" iyx="0" iyy="8.71533e-07" iyz="0" izx="0" izy="0" izz="8.71533e-07"/>
     </inertial>
   </link>
   <link name="l_shin">
@@ -1333,10 +1345,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.006965"/>
+      <mass value="0.0065"/>
       <origin rpy="0 0 0" xyz="-0.018 0 0.004"/>
       <!-- Inertial Axes -->
-      <inertia ixx="1.4823841666666667e-06" ixy="0" ixz="0" iyx="0" iyy="1.4823841666666667e-06" iyz="0" izx="0" izy="0" izz="2.104010416666667e-06"/>
+      <inertia ixx="1.38342e-06" ixy="0" ixz="0" iyx="0" iyy="1.38342e-06" iyz="0" izx="0" izy="0" izz="1.96354e-06"/>
     </inertial>
   </link>
   <link name="l_ankle">
@@ -1356,10 +1368,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.04"/>
+      <mass value="0.00152"/>
       <origin rpy="0 0 0" xyz="-0.007 0.0 0.007"/>
       <!-- Inertial Axes -->
-      <inertia ixx="5.226666666666667e-06" ixy="0" ixz="0" iyx="0" iyy="5.226666666666667e-06" iyz="0" izx="0" izy="0" izz="5.226666666666667e-06"/>
+      <inertia ixx="1.98613e-07" ixy="0" ixz="0" iyx="0" iyy="1.98613e-07" iyz="0" izx="0" izy="0" izz="1.98613e-07"/>
     </inertial>
   </link>
   <link name="l_foot">
@@ -1379,10 +1391,10 @@
       </geometry>
     </collision>
     <inertial>
-      <mass value="0.015"/>
+      <mass value="0.00157"/>
       <origin rpy="0 0 0" xyz="0.00925 0 -0.009"/>
       <!-- Inertial Axes -->
-      <inertia ixx="2.12125e-06" ixy="0" ixz="0" iyx="0" iyy="2.12125e-06" iyz="0" izx="0" izy="0" izz="7.041574611249999e-06"/>
+      <inertia ixx="2.22024e-07" ixy="0" ixz="0" iyx="0" iyy="2.22024e-07" iyz="0" izx="0" izy="0" izz="7.37018e-07"/>
     </inertial>
   </link>
   <link name="lfs_link">
@@ -1393,8 +1405,8 @@
          ImuCfg, wired in Phase 2) -->
     <inertial>
       <origin rpy="0 0 0" xyz="0 0 0"/>
-      <mass value="0.002"/>
-      <inertia ixx="6.594e-07" ixy="0.0" ixz="0.0" iyy="2.809e-07" iyz="0.0" izz="9.391e-07"/>
+      <mass value="0.00149"/>
+      <inertia ixx="4.91253e-07" ixy="0" ixz="0" iyy="2.0927e-07" iyz="0" izz="6.9963e-07"/>
     </inertial>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
