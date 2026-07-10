@@ -20,7 +20,9 @@ walk**, via privileged Teacher-Student RL (Katayama et al. 2504.00614). We are i
 = "just learn to balance."** Two full teacher runs have NOT yet produced balance; this session found
 and fixed the real root cause (broken mass model) and is now iterating on the reward/curriculum.
 
-**A validation-2 run (300 iters) is/was RUNNING as this was written** (see "Check the running job").
+**Validation-2 (300 iters) FINISHED and also plateaued** — episode_length 24→~50 (flat, noisy),
+same as validation-1. The alive reward + hip-yaw penalty + DR scale-down did not crack balance.
+**Leading next hypothesis (strong): exploration is too violent** — see the decision tree.
 
 ## Environment activation (ALWAYS run this first)
 
@@ -91,21 +93,30 @@ paste <(grep -oE "iteration [0-9]+" "$LOG" | awk '{print $2}') \
 - TensorBoard is running at **http://127.0.0.1:6006/** (`--logdir logs/rsl_rl/plen_teacher`, host
   127.0.0.1 only). Restart with the same flags if the machine rebooted.
 - **Success criterion:** `Mean episode length` climbs into the **hundreds** (max is 2000 steps = 20 s
-  @ 100 Hz). At iter ~108 it was ~48–50 — inconclusive yet. Judge from the finished curve.
+  @ 100 Hz). Validation-2 ended ~50, **flat** → FAILED (same as validation-1).
 
 ## Decision tree for the NEXT step (needs user sign-off before any >~15-min GPU run)
 
-1. **If validation-2 episode_length climbed strongly (into the hundreds):** balance is being learned.
-   Move to **stage 2** — reintroduce RND (`rnd_cfg.weight` back toward ~2.0, ideally with a decay
-   schedule), **ramp DR back up** toward the paper's values (undo the stage-1 scale-downs), maybe
-   lower `rew_alive`, widen the velocity command ranges (currently tiny ±0.05 m/s so the task is
-   effectively stand-still), and launch the full **1500-iter** run. User already pre-approved 1500
-   iters + TensorBoard earlier, but re-confirm given the config changed.
-2. **If it plateaued again (~flat, still ~50–100):** next lever is the **−200 termination cliff**
-   (`rew_termination`, NOT dt-scaled) — it dominates the value landscape. Try dt-scaling it down (e.g.
-   −20…−50) so the dense alive/upright shaping can actually steer. Also sanity-check the
-   `lin_vel_tracking = exp(-1000·err²)` term (near-zero gradient). Re-validate 300 iters.
-3. Always let the user watch a checkpoint in the GUI before big decisions (command below).
+**Both 300-iter validations plateaued at ~50 steps (~0.5 s).** The decisive clue: the trained policy
+(~0.5 s) survives **no longer than the no-policy passive `stand_check` (0.65–0.88 s)** — it does no
+better than doing nothing, so exploration itself is likely destabilizing.
+
+1. **TOP LEVER — shrink the exploration (do this next).** `_target_joint_pos = action_scale(0.5) *
+   action + default` with `init_noise_std=1.0` ⇒ every 100 Hz step randomly offsets all 12 leg
+   joints by ~**±0.5 rad (±28°)** — violent for a robot that can barely passively stand ~0.8 s. The
+   policy never experiences a "hold still and survive" trajectory to learn from. Try
+   **`action_scale` 0.5→~0.15** (`plen_issac_env_cfg.py`) and/or **`init_noise_std` 1.0→~0.5**
+   (`agents/rsl_rl_ppo_cfg.py`) so exploration is gentle around the standing pose, then re-validate
+   300 iters. Watch whether episode_length now clearly beats passive (>100–200).
+2. **Second lever — soften the −200 termination cliff** (`rew_termination`, NOT dt-scaled): it
+   dominates the value landscape; the dense alive/upright shaping can't steer against a −200 spike.
+   Try dt-scaling it down (e.g. −20…−50). Also the `lin_vel_tracking = exp(-1000·err²)` term has
+   ~zero gradient (commands are tiny ±0.05 m/s, so the task ≈ stand-still) — loosen the coefficient.
+3. **If balance IS learned (episode_length into the hundreds):** move to **stage 2** — reintroduce
+   RND (`rnd_cfg.weight`→~2.0, ideally decayed), **ramp DR back up** toward paper values (undo the
+   stage-1 scale-downs), maybe lower `rew_alive`, widen the velocity commands, launch the full
+   **1500-iter** run (re-confirm with user since the config changed).
+4. Always let the user watch a checkpoint in the GUI before big decisions (`play.py`, below).
 
 ## Useful commands
 
