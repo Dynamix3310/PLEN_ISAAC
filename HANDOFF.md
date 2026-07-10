@@ -1,124 +1,145 @@
 # Session handoff — read this first
 
-Written to let a fresh Claude Code session (e.g. after switching this machine to native Linux, or
-just resuming later) pick up exactly where this one left off, without re-deriving context from
-scratch. See `PLAN.md` for the full phase-by-phase plan and `NOTES_INSTALL.md` for the detailed,
-timestamped technical debugging log (every bug hit and how it was fixed, with reasoning).
+Written so a fresh Claude Code session can pick up **Phase 6 (teacher training)** exactly where this
+one left off. For deep history: `PLAN.md` (11-phase roadmap), `NOTES_INSTALL.md` (timestamped install
++ debugging log, incl. the completed native-Linux migration), `GUI_GUIDE.md` (Isaac Sim GUI steps).
+The auto-memory index at `.../memory/MEMORY.md` (`native-linux-isaac-env`, `phase-status-plen`) has
+the same state in condensed form.
 
-## UPDATE 2026-07-10 — native-Linux migration DONE, GPU PhysX works
+> The old WSL2→native-Linux migration handoff that used to live here is **done** — that content moved
+> to `NOTES_INSTALL.md` → "Native Linux migration (2026-07-10)". We are now fully on native Ubuntu
+> 26.04 with **GPU PhysX working** (`--device cuda`), 4096 humanoid envs fitting in ~5.8 GB of the
+> 8 GB RTX 4060 Laptop.
 
-The dual-boot happened. Now on **native Ubuntu 26.04** (user `dynamix`, repo at
-`/home/dynamix/ws/PLEN_ISAAC`). The whole Isaac Sim 5.1 / Isaac Lab 2.3.2 stack was reinstalled from
-scratch (via **miniforge/conda**, not deadsnakes — 26.04 ships Python 3.14), the USD was regenerated,
-and **all of Phases 0-5a were re-verified on GPU PhysX**. The two headline WSL2 blockers below (GPU
-PhysX hang, broken renderer path) are **gone** — `--device cuda` works and the 4096-env humanoid run
-fits in ~5GB of the 8GB GPU. See `NOTES_INSTALL.md` → "Native Linux migration (2026-07-10)" for the
-exact install steps, the four 26.04-specific gotchas (tmpfs `/tmp` quota, setuptools/flatdict, cmake
-sudo-skip, `~/isaac_compat_libs` old-ABI libs), the num_envs sweep table, and the working run recipe.
-**Everything below this box is WSL-era context — read it for the design history, but the migration
-questions it poses are already answered.** Next real work: Phase 6 (see bottom).
+---
 
-## Status at a glance
+## TL;DR — where we are
 
-**Done and verified (Phases 0-5a):** WSL2 Ubuntu 24.04 + Isaac Sim 5.1 + Isaac Lab 2.3.2 install,
-URDF→USD conversion, full humanoid `DirectRLEnv` (obs/action space, 3 IMUs matching the Katayama
-paper's foot-mounted-IMU config, contact sensors), the complete 20-term paper reward function,
-full domain randomization (Table IV) + observation noise (Table II), and a synthetic MG90S
-actuator proxy (backlash + slew limit). Every phase was smoke-tested clean (no NaN, no crashes) on
-this machine using `--device cpu` (see "The one big WSL2-specific decision" below).
+Training a 0.36 kg gear-driven PLEN2 humanoid (12-DOF legs, 6 held arms, 3 IMUs) to **balance, then
+walk**, via privileged Teacher-Student RL (Katayama et al. 2504.00614). We are in **Phase 6, stage 1
+= "just learn to balance."** Two full teacher runs have NOT yet produced balance; this session found
+and fixed the real root cause (broken mass model) and is now iterating on the reward/curriculum.
 
-**Not started:** Phase 6 (RND + PPO teacher training) onward. This is genuinely the next step.
+**A validation-2 run (300 iters) is/was RUNNING as this was written** (see "Check the running job").
 
-**Paused mid-decision:** the user was weighing whether to dual-boot this laptop to native Linux,
-specifically because Isaac Sim's GUI renderer is completely broken under WSL2 (see below) — a
-`git push` was requested to preserve everything before making that call. **If you're reading this
-from a fresh native-Linux install, that decision has presumably already been made** — go re-read
-the "What changes on native Linux" section below and act on it before resuming Phase 6.
-
-## The one big WSL2-specific decision that may no longer apply
-
-**GPU PhysX hangs indefinitely under this machine's WSL2 setup** (confirmed via `py-spy`: stuck in
-`initialize_physics`/`_warm_start`, a PhysX GPU warm-start call) — root cause never fully
-identified, but web research strongly suggested a driver-version/PhysX-build compatibility gap
-specific to WSL2's GPU virtualization layer, not a problem with the code or the physical GPU itself
-(CUDA compute via `torch.cuda`/`nvidia-smi` works completely normally). Every phase in this repo
-was therefore built and tested with `--device cpu` (CPU PhysX), which works fine and gave strong
-throughput (50-63k steps/s at 4096 trivial cartpole envs) — but is a real ceiling on how big/fast
-real humanoid training can go.
-
-**If you're now on native Linux (no WSL2 layer), re-test GPU PhysX from scratch before assuming
-you still need `--device cpu`:**
+## Environment activation (ALWAYS run this first)
 
 ```bash
-python scripts/rsl_rl/train.py --task Template-Plen-Issac-Direct-v0 --headless --num_envs 4 --max_iterations 5 --device cuda
+source ~/miniforge3/etc/profile.d/conda.sh && conda activate env_isaaclab
+export TMPDIR=~/pip_tmp OMNI_KIT_ACCEPT_EULA=Y LD_LIBRARY_PATH=~/isaac_compat_libs:$LD_LIBRARY_PATH
+cd /home/dynamix/ws/PLEN_ISAAC
 ```
+- `TMPDIR=~/pip_tmp` is mandatory — `/tmp` is a small tmpfs with a quota that breaks Isaac (EDQUOT).
+- `~/isaac_compat_libs` on `LD_LIBRARY_PATH` supplies old-ABI libs (libxml2.so.2, libicuuc.so.75,
+  libGLU.so.1) that Ubuntu 26.04 renamed.
+- The USD (`source/PLEN_ISSAC/usd/`) is gitignored but **already regenerated and present** on this
+  machine. Only re-run `scripts/tools/convert_urdf.py` if you change the URDF geometry/mass. (We
+  changed only a URDF *comment* this session — no re-conversion needed.)
+- NVIDIA driver must stay on **580** (production). Driver 595 beta breaks the RTX renderer.
 
-If this completes in seconds (not hangs for 15+ minutes), the WSL2-specific bug is gone and you
-should switch to GPU PhysX for everything from here on — it will very likely let you run
-dramatically higher `num_envs` and train much faster, which matters a lot for Phase 6 onward. If it
-still hangs, `--device cpu` remains the fallback exactly as before.
+## What this session did (all committed; user pushes manually — do NOT push)
 
-Separately: **the GUI/Vulkan renderer was also completely broken under WSL2** (missing Mesa "dzn"
-D3D12-translation driver — a known, currently-unresolved upstream WSL2+Ubuntu-24.04+NVIDIA bug, not
-something we misconfigured). This blocked any visual inspection (Isaac Sim GUI, `--video` capture)
-the whole session; `scripts/tools/inspect_robot.py` (console-only joint-state verification) was
-built as a workaround and is a permanent, still-useful tool regardless of renderer status. **On
-native Linux this should likely just work** — worth testing `python scripts/tools/inspect_robot.py
---device cuda` (no `--headless`) early on to confirm you finally have a real GUI.
+Commits, newest first (branch `master`):
+- `18729d9` **Stage-1 reward/DR fixes** (see below)
+- `34b1a29` Spawn height 0.20→0.16 (feet start on ground); restored `entropy_coef=0.005`
+- `d406b5e` **Mass-model fix** — the big one
+- `2cffb16` (prior session) native-Linux migration + Phase 6 config
 
-## Other things that are WSL2-specific and won't apply natively
+### The root cause we found
+Run-1 (1500 iters) failed because the **URDF→USD converter injected a phantom 1 kg** into the
+massless `base_footprint` (2/3 of the robot, at torso height), plus several leg links were 40 g
+placeholders → a top-heavy **1.5 kg** robot the 0.18 Nm MG90S servos could never balance. Fixed with
+real CAD masses → **0.36 kg total**. The earlier "over-exploration" theory (someone had zeroed
+`entropy_coef` and RND weight) was a **red herring** — reverted.
 
-- No more `wsl.exe -d Ubuntu -- bash -lc "..."` wrapping — just run commands directly.
-- No more `/mnt/c/Users/...` path prefix — the repo will presumably live at a normal native path.
-- The `--experience /path/to/isaaclab.python.headless.kit` flag was needed for one-off tool scripts
-  (`convert_urdf.py`, `inspect_robot.py`, etc.) specifically to dodge the broken WSL2 GPU-foundation
-  detection path (see `NOTES_INSTALL.md` Phase 1 findings, the `nvidia-smi` hardcoded-path issue).
-  Try without it first on native Linux; only re-add if you hit the same "GPU Foundation: Failed to
-  create any GPU devices" error.
-- `.wslconfig` RAM tuning (bumped WSL2 from a default 7.6GB to 12GB) is irrelevant — native Linux
-  sees full system RAM automatically.
-- Python 3.11 via the deadsnakes PPA may or may not be needed depending on what the native distro
-  ships by default — check `python3 --version` / `apt-cache policy python3.11` first.
+### KEY STRUCTURAL FACT (don't forget this)
+The leg has **NO roll / frontal-plane joints** — only pitch `(0,1,0)` and yaw `(0,0,1)` axes. So the
+robot is **passively unstable in EVERY pose** (a crouch probe showed all bent-knee poses topple
+*faster* than the zero pose), and lateral balance has no ankle/hip-roll authority. **Do not chase a
+"statically stable" default pose — it doesn't exist.** Balance must be learned actively. Keep the
+zero pose (user visually confirmed it; it's the most passively stable).
 
-## What does NOT change — carries over as-is
+### Validation-1 (300 iters, corrected mass) — still failed
+Survival only 0.29→0.45 s; policy **freezes**. GUI inspection by the user showed: freezes (no
+positive reason to stay up), **splays hip-yaw to ±90°** (degenerate "widen base" exploit), buckles at
+straight knees, falls backward.
 
-All the actual robotics/RL code: `plen_issac_env.py`, `plen_issac_env_cfg.py`, `assets/plen.py`,
-`mdp/events.py`, `actuators/mg90s_proxy.py`, the converted USD generation process
-(`scripts/tools/convert_urdf.py`), the reward function, domain randomization ranges, and every
-design decision documented in `PLAN.md`/`NOTES_INSTALL.md`. None of that is WSL2-specific — it's
-plain Isaac Lab Python code that should behave identically on any Linux running the same Isaac Sim
-5.1 / Isaac Lab 2.3.2 versions. Re-run the Phase 0-5a smoke tests once on the new setup just to
-confirm (should be fast since nothing about the code changed), then move straight to Phase 6.
+### Stage-1 fixes in `18729d9` (this is what validation-2 tests)
+- **Dense alive reward `rew_alive=5.0`** (+5/s while upright) — the ONLY positive per-step signal, so
+  staying up is an active objective instead of merely avoiding the −200 fall cliff. Kills the freeze.
+- **Hip-yaw penalty `rew_hip_yaw=-2.0`** (`sum(hip_yaw²)`) — kills the ±90° splay.
+- **DR scaled down** for the light robot: `add_base_mass` 0.2→**0.05** kg (was +55% of total mass on
+  the torso!), push force 0.3→**0.15** N, torque 0.01→**0.005**.
+- Kept: zero pose, `entropy_coef=0.005`, **RND weight=0.0** (off for stage 1).
+- (also fixed an illegal `--` inside a URDF XML comment.)
+Code: new terms computed in `plen_issac_env.py` `_get_rewards()`; hip-yaw joint indices resolved in
+`__init__` as `self._hip_yaw_local`; weights + DR in `plen_issac_env_cfg.py`. Verified by a 5-iter
+smoke test (logs `Episode_Reward/alive` + `hip_yaw`, no errors).
 
-**Note:** `source/PLEN_ISSAC/usd/` (the converted robot USD) is gitignored and does NOT come along
-via `git clone` — regenerate it with `scripts/tools/convert_urdf.py` (see `NOTES_INSTALL.md`'s
-"Verified working commands" section for the exact invocation) before running anything else.
+## Check the running job (do this FIRST in the new session)
 
-## Immediate next step (Phase 6)
+```bash
+pgrep -af "train.py --task PLEN"          # still running?
+LOG=~/isaac_logs/train_validation300_v2.log
+grep -i "Training time" "$LOG"            # present => finished
+# trajectory:
+paste <(grep -oE "iteration [0-9]+" "$LOG" | awk '{print $2}') \
+      <(grep "Mean episode length:" "$LOG" | awk '{print $NF}') \
+      <(grep "Mean reward:" "$LOG" | awk '{print $NF}') | awk 'NR%20==0'
+```
+- Run dir / checkpoints: `logs/rsl_rl/plen_teacher/2026-07-10_22-50-23/` (`model_*.pt`).
+- TensorBoard is running at **http://127.0.0.1:6006/** (`--logdir logs/rsl_rl/plen_teacher`, host
+  127.0.0.1 only). Restart with the same flags if the machine rebooted.
+- **Success criterion:** `Mean episode length` climbs into the **hundreds** (max is 2000 steps = 20 s
+  @ 100 Hz). At iter ~108 it was ~48–50 — inconclusive yet. Judge from the finished curve.
 
-Per `PLAN.md`'s own discipline, before committing to a real teacher-training run:
-1. Re-run the `num_envs` ceiling sweep for the *actual humanoid* env (not just cartpole — this env
-   is much heavier per-env: 18-body articulation, 3 IMU sensors, contact sensor, domain
-   randomization). If GPU PhysX now works (see above), this ceiling could be dramatically higher
-   than the CPU-PhysX numbers found this session.
-2. Run a short calibration pass (~100-200 iterations) to measure iterations/minute on whatever
-   hardware you're now on, before agreeing on a real run length with the user.
-3. Then implement the actual RND + PPO teacher config (`agents/rsl_rl_ppo_cfg.py` still has
-   cartpole-placeholder hidden dims/iteration counts — real tuning is explicitly Phase 6's job, not
-   done yet) and get user sign-off before any run expected to exceed ~15-20 minutes.
-4. Also worth an early check: is `lin_vel_tracking` reward still pinned at 0 (see `PLAN.md` Phase
-   3's open item)? If so and the robot is otherwise visibly standing/stepping, that's the signal to
-   revisit the paper's `exp(-1000·error²)` coefficient.
+## Decision tree for the NEXT step (needs user sign-off before any >~15-min GPU run)
 
-## Also unresolved as of this handoff
+1. **If validation-2 episode_length climbed strongly (into the hundreds):** balance is being learned.
+   Move to **stage 2** — reintroduce RND (`rnd_cfg.weight` back toward ~2.0, ideally with a decay
+   schedule), **ramp DR back up** toward the paper's values (undo the stage-1 scale-downs), maybe
+   lower `rew_alive`, widen the velocity command ranges (currently tiny ±0.05 m/s so the task is
+   effectively stand-still), and launch the full **1500-iter** run. User already pre-approved 1500
+   iters + TensorBoard earlier, but re-confirm given the config changed.
+2. **If it plateaued again (~flat, still ~50–100):** next lever is the **−200 termination cliff**
+   (`rew_termination`, NOT dt-scaled) — it dominates the value landscape. Try dt-scaling it down (e.g.
+   −20…−50) so the dense alive/upright shaping can actually steer. Also sanity-check the
+   `lin_vel_tracking = exp(-1000·err²)` term (near-zero gradient). Re-validate 300 iters.
+3. Always let the user watch a checkpoint in the GUI before big decisions (command below).
 
-- **Dual-boot decision itself**: discussed disk space (~110GB free on the main NVMe, sufficient),
-  boot mode (UEFI, standard), and this specific laptop model (MSI Katana 15 B13VFK, i7-13620H +
-  RTX 4060 Laptop) showed no known Linux compatibility dealbreakers in a web search — but the user
-  had not yet committed to actually doing it when this was written. If you're reading this on a
-  freshly-dual-booted native Linux system, that answers itself.
-- **Visual inspection of the robot model**: the user was mid-way through trying NVIDIA Omniverse
-  USD Composer as a **native Windows app** (not inside WSL) to sidestep the broken WSL2 renderer,
-  specifically to open `source/PLEN_ISSAC/usd/plen/plen.usd` and visually confirm the geometry. If
-  now on native Linux, this whole workaround is probably moot — just try Isaac Sim's own GUI
-  directly first.
+## Useful commands
+
+```bash
+# Watch a trained policy in the Isaac Sim GUI (run in the DESKTOP session, not a bg job):
+python scripts/rsl_rl/play.py --task PLEN-Flat-Direct-v0 --device cuda --num_envs 16
+# (auto-loads the latest logs/rsl_rl/plen_teacher/ checkpoint)
+
+# Train (headless):
+python scripts/rsl_rl/train.py --task PLEN-Flat-Direct-v0 --headless --device cuda \
+    --num_envs 4096 --max_iterations 300 --seed 0
+
+# No-policy standing check + per-body mass report (headless, no DR):
+python scripts/tools/stand_check.py --headless --device cuda --seconds 4
+# (drop --headless to watch it in the GUI)
+
+# TensorBoard:
+tensorboard --logdir logs/rsl_rl/plen_teacher --port 6006 --host 127.0.0.1
+```
+Throwaway diagnostics live in `~/isaac_logs/` and `$CLAUDE_JOB_DIR/tmp/crouch_probe.py`.
+Long runs: launch with `nohup ... &` + `disown` (chained `while`-wait wrappers proved unreliable as
+bg jobs — launch training directly and poll `~/isaac_logs/*.log`).
+
+## Task / file map
+
+- Gym task id: **`PLEN-Flat-Direct-v0`** (registered in `.../tasks/direct/plen_issac/__init__.py`).
+- Env: `source/PLEN_ISSAC/PLEN_ISSAC/tasks/direct/plen_issac/plen_issac_env.py`
+- Env cfg (reward weights, DR, command ranges): `.../plen_issac_env_cfg.py`
+- Robot cfg (spawn pose, actuators): `.../assets/plen.py`
+- Teacher RL cfg (PPO+RND, entropy, hidden dims): `.../agents/rsl_rl_ppo_cfg.py`
+- URDF (masses, joints): `source/PLEN_ISSAC/urdf/plen.urdf`
+
+## Constraints / etiquette carried over
+- **Commit but never push** — the user pushes manually ("I will push by myself. No need gh").
+- **Get user sign-off before any GPU run expected to exceed ~15–20 min.**
+- Deploy target is **Raspberry Pi 5** (paper says Pi 4B — treat as Pi 5). Phases 5b/10/11 block on
+  physical hardware (assembled robot, IMUs, Pi 5).
