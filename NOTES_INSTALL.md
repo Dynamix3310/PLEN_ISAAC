@@ -108,3 +108,121 @@ Checkpoints land in `logs/rsl_rl/cartpole_direct/<timestamp>/`. Kit log for deep
 # --experience .../isaaclab.python.headless.kit and -u, per the Phase 1 findings above.
 wsl.exe -d Ubuntu -- bash -lc "cd '/mnt/c/Users/DYNAMIX/Desktop/+/PLEN_ISAAC' && source ~/env_isaaclab/bin/activate && python -u scripts/tools/convert_urdf.py source/PLEN_ISSAC/urdf/plen.urdf source/PLEN_ISSAC/usd/plen/plen.usd --joint-stiffness 2.0 --joint-damping 0.1 --joint-target-type position --headless --device cpu --experience /home/fatibrother/IsaacLab_ref/apps/isaaclab.python.headless.kit"
 ```
+
+---
+
+## Native Linux migration (2026-07-10) — env rebuilt from scratch, GPU PhysX now works
+
+The project moved off WSL2 to **native Ubuntu 26.04 LTS** (kernel 7.x, user `dynamix`, repo at
+`/home/dynamix/ws/PLEN_ISAAC`; same laptop — MSI Katana 15 B13VFK, RTX 4060 Laptop 8GB, driver
+595.71.05 / CUDA 13.2). Everything above (all robotics/RL code) carried over unchanged via git; only
+the Isaac install + the converted USD had to be rebuilt. The commands above are WSL-era — see the new
+run recipe below.
+
+### Install method changed: conda, not deadsnakes venv
+
+Ubuntu 26.04 ships **Python 3.14** and has no python3.11; Isaac Sim 5.1 needs exactly 3.11. Used
+**miniforge/conda** (Isaac Lab's recommended path, no sudo, distro-independent) instead of the WSL-era
+deadsnakes pip venv:
+- `~/miniforge3` → `conda create -n env_isaaclab python=3.11` (3.11.15).
+- `pip install "isaacsim[all,extscache]==5.1.0" --extra-index-url https://pypi.nvidia.com`
+- `~/IsaacLab_ref` cloned at `v2.3.2`, `./isaaclab.sh --install rsl_rl` (→ isaaclab 0.54.2,
+  isaaclab_rl 0.4.7, rsl-rl-lib 3.1.2, torch 2.7.0+cu128).
+- `pip install -e source/PLEN_ISSAC`.
+
+### Four install gotchas hit on 26.04 (all fixed without sudo)
+
+1. **`/tmp` is a 7.5GB RAM tmpfs with `usrquota`** → pip unpacking multi-GB torch/CUDA wheels there
+   overflows it and dies with `[Errno 122] 磁碟配額已滿` (EDQUOT, *disk quota* not ENOSPC — `df`
+   showed 54GB free on `/`). **Fix: `export TMPDIR=~/pip_tmp`** (on the big disk) for every pip
+   install AND every Kit/training run (Kit also writes shader cache to TMPDIR). This is permanent, not
+   one-off.
+2. **`flatdict` build fails** — same `pkg_resources` issue as WSL, but worse: the conda env's
+   setuptools was ≥81 which *removed* `pkg_resources` entirely. Fix: `pip install "setuptools<81"`
+   first (restores pkg_resources), then `pip install --no-build-isolation flatdict==4.0.1`.
+3. **`isaaclab.sh --install` wants `sudo apt install cmake build-essential`** and dies non-interactively
+   (`sudo: A terminal is required`). But the script *skips* that whole step if `cmake` is already on
+   PATH. Fix: `conda install -c conda-forge cmake` (gcc/g++/make were already present) — no sudo
+   needed.
+4. **Missing old-ABI system libraries** — 26.04 ships newer sonames than Isaac Sim 5.1 was built
+   against, so Kit plugins fail with `cannot open shared object file`: `libxml2.so.2` (26.04 has
+   `.so.16`), `libicuuc.so.75` + the ICU 75 set (26.04 newer), `libGLU.so.1`. Collected old-ABI copies
+   into **`~/isaac_compat_libs`** (extracted from throwaway conda-forge envs: `libxml2<2.14`, `icu=75`,
+   `libglu`) and put that dir on `LD_LIBRARY_PATH` for all Isaac runs. `sudo apt install libxml2`
+   would NOT help — 26.04's package provides the new `.so.16`, not the `.so.2` Isaac needs.
+
+### The one big WSL2 blocker is GONE: GPU PhysX works natively
+
+`--device cuda` humanoid smoke test (4 envs, 5 iters) ran in **~4 s** — no 15-min `_warm_start` hang.
+Log confirms `Using device: cuda`, no NaN/ERROR. **Use `--device cuda`, not `--device cpu`, from here
+on.** (The nvidia-smi-at-/usr/lib/wsl path issue is also gone — nvidia-smi is at /usr/bin — so the
+WSL-era `--experience .../headless.kit` flag is no longer needed for tool scripts.)
+
+### num_envs ceiling sweep on the REAL humanoid (GPU PhysX, RTX 4060 8GB)
+
+All clean, no OOM/NaN. Throughput rises with parallelism; 4096 (the paper's target, previously assumed
+not to fit under WSL/CPU) fits with headroom:
+
+| num_envs | ~throughput | peak VRAM |
+|---|---|---|
+| 512  | ~6.9k steps/s | — |
+| 1024 | ~10.7k steps/s | — |
+| 2048 | ~14.4k steps/s | — |
+| 4096 | ~18.6k steps/s | **~5.0 GB / 8.2 GB** (idle 0.4 GB) |
+
+**4096 envs is a safe Phase-6 choice** (~3 GB VRAM headroom). Ceiling is higher still but no need to
+push past the paper's own target.
+
+### RTX renderer — was broken on driver 595.71.05, FIXED by switching to production driver 580
+
+**RESOLVED 2026-07-10:** switched `nvidia-driver-595-open` → **`nvidia-driver-580-open` (580.159.03,
+production branch)** via apt (prebuilt module for kernel 7.0.0-27 existed, so no DKMS/compile risk),
+then rebooted. RTX rendering now works — `--video` produces valid mp4s, CUDA/PhysX unaffected. Exact
+commands used:
+```bash
+sudo apt install -y nvidia-driver-580-open linux-modules-nvidia-580-open-7.0.0-27-generic  # removes 595
+sudo reboot
+# rollback if ever needed: sudo apt install -y nvidia-driver-595-open linux-modules-nvidia-595-open-7.0.0-27-generic && sudo reboot
+```
+The original crash (kept below for the record) — on the beta 595 driver, any renderer run SIGSEGV'd:
+
+Any run that brings up the renderer — `--video`/`--enable_cameras`, or a non-`--headless` GUI window —
+**SIGSEGVs (exit 139) inside NVIDIA's RTX renderer plugins** at Hydra-engine creation:
+`librtx.scenedb.plugin.so` → `libcarb.scenerenderer-rtx.plugin.so` → `libomni.hydra.rtx.plugin.so`
+(`createHydraEngine`; Python side `omni.kit.widget.viewport/.../texture.py:377 __enable_hydra_engine`).
+Reproduced identically under three Vulkan configs (default; `VK_ICD_FILENAMES`=nvidia-only;
+Optimus `__VK_LAYER_NV_optimus=NVIDIA_only __NV_PRIME_RENDER_OFFLOAD=1`) — so it is NOT ICD/Optimus
+selection, it is the **RTX renderer vs the installed driver**.
+
+- Installed driver is **595.71.05** (a new-feature/beta branch). Isaac Sim 5.1 wants the **Latest
+  Production Branch, ≥580.65.06**. CUDA/PhysX works on 595 (stable API surface) but the RTX renderer
+  does not. **This is the native-Linux analogue of the WSL renderer being broken — different cause
+  (driver branch, not missing dzn), same effect: no video/GUI until fixed.**
+- **Fix (user action, sudo+reboot, NOT done automatically):** install an NVIDIA *production-branch*
+  driver (e.g. 580.65.06 / a 570.x–580.x production release), then re-test `... --video ...`. Risk:
+  could disturb the working CUDA/PhysX — production branches are generally safe but it's a host-wide
+  change, so it's the user's call.
+- **Headless training is completely unaffected** (never loads the renderer). Phase 6 does not need it.
+- Visual verification meanwhile: `python scripts/tools/inspect_robot.py --headless --device cuda`
+  (console joint-sweep, no renderer) — confirms the robot loads (36 bodies / 18 joints) and each leg
+  joint tracks position commands (thigh/knee show large error under load — the effort-limited MG90S +
+  unbalanced zero pose, the known Phase-2 behavior, not a regression).
+
+### Verified working run recipe (native Linux)
+
+```bash
+# prelude required for ALL Isaac commands (conda + TMPDIR + EULA + compat libs)
+source ~/miniforge3/etc/profile.d/conda.sh && conda activate env_isaaclab
+export TMPDIR=~/pip_tmp OMNI_KIT_ACCEPT_EULA=Y LD_LIBRARY_PATH=~/isaac_compat_libs:$LD_LIBRARY_PATH
+cd /home/dynamix/ws/PLEN_ISAAC
+
+# regenerate the (gitignored) USD:
+python -u scripts/tools/convert_urdf.py source/PLEN_ISSAC/urdf/plen.urdf \
+  source/PLEN_ISSAC/usd/plen/plen.usd --joint-stiffness 2.0 --joint-damping 0.1 \
+  --joint-target-type position --headless --device cpu
+
+# train (task id is PLEN-Flat-Direct-v0):
+python scripts/rsl_rl/train.py --task PLEN-Flat-Direct-v0 --headless \
+  --num_envs 4096 --max_iterations <N> --device cuda
+```
+

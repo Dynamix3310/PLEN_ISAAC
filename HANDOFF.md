@@ -5,6 +5,19 @@ just resuming later) pick up exactly where this one left off, without re-derivin
 scratch. See `PLAN.md` for the full phase-by-phase plan and `NOTES_INSTALL.md` for the detailed,
 timestamped technical debugging log (every bug hit and how it was fixed, with reasoning).
 
+## UPDATE 2026-07-10 — native-Linux migration DONE, GPU PhysX works
+
+The dual-boot happened. Now on **native Ubuntu 26.04** (user `dynamix`, repo at
+`/home/dynamix/ws/PLEN_ISAAC`). The whole Isaac Sim 5.1 / Isaac Lab 2.3.2 stack was reinstalled from
+scratch (via **miniforge/conda**, not deadsnakes — 26.04 ships Python 3.14), the USD was regenerated,
+and **all of Phases 0-5a were re-verified on GPU PhysX**. The two headline WSL2 blockers below (GPU
+PhysX hang, broken renderer path) are **gone** — `--device cuda` works and the 4096-env humanoid run
+fits in ~5GB of the 8GB GPU. See `NOTES_INSTALL.md` → "Native Linux migration (2026-07-10)" for the
+exact install steps, the four 26.04-specific gotchas (tmpfs `/tmp` quota, setuptools/flatdict, cmake
+sudo-skip, `~/isaac_compat_libs` old-ABI libs), the num_envs sweep table, and the working run recipe.
+**Everything below this box is WSL-era context — read it for the design history, but the migration
+questions it poses are already answered.** Next real work: Phase 6 (see bottom).
+
 ## Status at a glance
 
 **Done and verified (Phases 0-5a):** WSL2 Ubuntu 24.04 + Isaac Sim 5.1 + Isaac Lab 2.3.2 install,
