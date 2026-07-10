@@ -26,8 +26,15 @@ class PlenIssacEnv(DirectRLEnv):
     def __init__(self, cfg: PlenIssacEnvCfg, render_mode: str | None = None, **kwargs):
         super().__init__(cfg, render_mode, **kwargs)
 
-        self._leg_dof_idx, _ = self.robot.find_joints(LEG_JOINT_NAMES)
+        self._leg_dof_idx, _leg_names = self.robot.find_joints(LEG_JOINT_NAMES)
         self._default_leg_joint_pos = self.robot.data.default_joint_pos[:, self._leg_dof_idx].clone()
+        # Local (within the 12-leg-joint vector) indices of the two hip-yaw joints. The policy was
+        # observed driving these to their ±90° limits to splay the feet into a line (a degenerate
+        # "widen the base" exploit) before toppling -- penalized in _get_rewards to remove it.
+        self._hip_yaw_local = torch.tensor(
+            [i for i, n in enumerate(_leg_names) if n in ("rb_servo_r_hip", "lb_servo_l_hip")],
+            dtype=torch.long, device=self.device,
+        )
 
         self._torso_body_id, _ = self.contact_sensor.find_bodies("torso")
         l_foot_id, _ = self.contact_sensor.find_bodies("l_foot")
@@ -92,6 +99,7 @@ class PlenIssacEnv(DirectRLEnv):
         self._episode_sums = {
             key: torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
             for key in [
+                "alive", "hip_yaw",
                 "lin_vel_tracking", "ang_vel_tracking", "base_rotation", "base_height",
                 "lin_vel_penalty", "ang_vel_penalty", "contact_state", "feet_air_time",
                 "feet_clearance", "stance_feet_slip", "feet_distance", "knee_distance",
@@ -344,10 +352,22 @@ class PlenIssacEnv(DirectRLEnv):
         action_2nd_diff = self._actions - 2.0 * self._previous_actions + self._previous_previous_actions
         r_action_smoothness = torch.sum(torch.square(action_2nd_diff), dim=1) * cfg.rew_action_smoothness * dt
 
+        # -- alive bonus (dense): the ONLY positive per-step signal, so "stay upright" is an active
+        # objective rather than merely "avoid the -200 fall cliff". Without it every step is net-
+        # negative and the least-bad policy is to freeze (observed in the 300-iter validation).
+        r_alive = (~self.reset_terminated).float() * cfg.rew_alive * dt
+
+        # -- hip-yaw penalty: squared deviation of the two hip-yaw joints from their default (0),
+        # to kill the ±90° foot-splay exploit. Gentle near 0, strong at the ±1.57 limits.
+        hip_yaw_rel = joint_pos_rel[:, self._hip_yaw_local]
+        r_hip_yaw = torch.sum(torch.square(hip_yaw_rel), dim=1) * cfg.rew_hip_yaw * dt
+
         # -- termination (not dt-scaled: one-time penalty, not a rate) --
         r_termination = self.reset_terminated.float() * cfg.rew_termination
 
         rewards = {
+            "alive": r_alive,
+            "hip_yaw": r_hip_yaw,
             "lin_vel_tracking": r_lin_vel_tracking,
             "ang_vel_tracking": r_ang_vel_tracking,
             "base_rotation": r_base_rotation,

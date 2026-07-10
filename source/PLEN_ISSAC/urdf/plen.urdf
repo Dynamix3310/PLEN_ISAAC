@@ -598,7 +598,7 @@
   <!-- Links -->
   <!-- base_footprint is a virtual ground-projection root frame (physically massless). It has no
        inertial in the source URDF, which makes Isaac Sim's URDF->USD converter inject a DEFAULT
-       1.0 kg mass here -- 2/3 of the whole robot, sitting at torso height, making the ~0.5 kg robot
+       1.0 kg mass here (2/3 of the whole robot), sitting at torso height, making the ~0.5 kg robot
        hopelessly top-heavy (collapses in ~0.16 s under zero action; verified via stand_check.py).
        We give it a negligible 1 g inertial so the converter uses this instead of the 1 kg default.
        The real base inertia comes from `torso` (fixed-jointed here). -->

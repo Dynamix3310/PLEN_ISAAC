@@ -26,9 +26,10 @@ LEG_JOINT_NAMES = [
 
 @configclass
 class EventCfg:
-    """Domain randomization -- Katayama et al. (2504.00614) Table IV, transcribed as given. Total
-    robot mass is ~1.5 kg (measured from the converted USD, close to EVAL-03's 1.73 kg), so the
-    paper's absolute ranges are used directly rather than rescaled.
+    """Domain randomization -- Katayama et al. (2504.00614) Table IV. NOTE: after the mass-model
+    correction the robot is ~0.36 kg (not the ~1.5 kg the converted USD originally reported), so the
+    absolute mass/push ranges below are scaled DOWN for the stage-1 learn-to-balance run (see the
+    per-term comments) and should be ramped back toward the paper's values for stage-2 robustness.
 
     Mass/friction/restitution/COM/actuator-gain terms fire once at episode reset ("reset" mode,
     i.e. per-env whenever that env resets, not literally once at startup -- gives each new episode
@@ -52,7 +53,10 @@ class EventCfg:
         mode="reset",
         params={
             "asset_cfg": SceneEntityCfg("robot", body_names="torso"),
-            "mass_distribution_params": (0.0, 0.2),
+            # Stage-1: scaled down from the paper's 1.5 kg-tuned (0.0, 0.2). On the corrected 0.36 kg
+            # robot, +0.2 kg on the torso is +55% of total mass placed at the top -- randomly making
+            # some episodes unbalanceable. +0.05 kg (~14%) is the comparable relative perturbation.
+            "mass_distribution_params": (0.0, 0.05),
             "operation": "add",
         },
     )
@@ -79,16 +83,17 @@ class EventCfg:
 
     # placeholder magnitude -- Table IV doesn't give an explicit push force/torque range (only
     # implies pushing exists, via the "Base push force/torque" privileged observation rows in
-    # Table I); scaled to plausibly perturb a 1.5 kg robot without immediately toppling it every
-    # time. Tune once Phase 6 shows whether this is too aggressive/weak.
+    # Table I). Stage-1: halved from (-0.3, 0.3) -- on the corrected 0.36 kg robot the old range gave
+    # ~4x the acceleration it did on the 1.5 kg model, knocking a not-yet-stable policy over before
+    # it could learn to balance. Ramp back up for robustness once standing is learned (stage 2).
     push_robot = EventTerm(
         func=plen_mdp.push_robot_and_track,
         mode="interval",
         interval_range_s=(2.0, 5.0),
         params={
             "asset_cfg": SceneEntityCfg("robot", body_names="torso"),
-            "force_range": (-0.3, 0.3),
-            "torque_range": (-0.01, 0.01),
+            "force_range": (-0.15, 0.15),
+            "torque_range": (-0.005, 0.005),
         },
     )
 
@@ -230,6 +235,11 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # "- 2a_{t-1} - a_{t-2}" (should be the standard 2nd-order-difference "+"); implemented as the
     # standard finite-difference form, per Katayama's own eq. reference to the well-known pattern.
     rew_termination = -200.0  # 1_termination -- NOT dt-scaled
+    # Stage-1 (learn-to-balance) additions, NOT in the paper's Table III:
+    rew_alive = 5.0  # +5/s while upright -- the only dense POSITIVE signal, so staying up is an
+    # active objective instead of merely avoiding the -200 cliff (fixes the "freeze" failure mode
+    # seen in the first 300-iter validation). Rebalance/lower once a gait is being learned (stage 2).
+    rew_hip_yaw = -2.0  # sum(hip_yaw^2) -- suppresses the observed ±90° foot-splay exploit.
 
     # target standing height [m] for the "base height" reward -- matches the measured zero-pose
     # standing height (feet on ground), same as init_state.pos z in assets/plen.py.
