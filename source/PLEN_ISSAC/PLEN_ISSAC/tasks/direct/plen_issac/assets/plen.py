@@ -97,7 +97,13 @@ PLEN_CFG = ArticulationCfg(
             max_depenetration_velocity=1.0,
         ),
         articulation_props=sim_utils.ArticulationRootPropertiesCfg(
-            enabled_self_collisions=True,
+            # was True. The URDF->USD convex-hull collision meshes overlap at deep swing angles
+            # (the torso hull fills the hip cavity), so any 30-40 deg thigh swing SLAMS the torso
+            # with 30-80 N of penetration-resolution force and trips the torso-contact termination
+            # -- measured 2026-07-11 while playing the official (physically real!) walk motion.
+            # Every gait attempt during training was being instantly killed by this artifact.
+            # Real leg-crossing is discouraged by the feet/knee proximity penalties instead.
+            enabled_self_collisions=False,
             solver_position_iteration_count=4,
             solver_velocity_iteration_count=0,
         ),

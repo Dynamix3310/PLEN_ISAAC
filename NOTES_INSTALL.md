@@ -339,3 +339,20 @@ imitation reference (match `gait_cycle_time_s` to the keyframes' 1.58 s cycle), 
 shape RL can't find, RL supplies the feedback the open-loop script lacks. This deviates from
 Katayama's pure-RL recipe; document it as such in the research write-up.
 
+
+### Imitation-track addendum (2026-07-12, walk runs v1-v5)
+
+The official-keyframe imitation stack was built out over five runs: sign calibration by
+static-FK scoring (per-joint URDF axis normalization; rolls must NOT be right-mirrored though
+pitches must -- mirrored rolls scissor the legs), keyframes limit-clamped (knee peaks 1.056 rad
+vs 0.9 limit), self-collisions disabled (convex-hull thigh/torso overlap fired 30-80 N phantom
+contacts + termination on every deep swing -- also the reason "servo output looked wrong" on the
+hanging-rig viewer: it was a collision-explosion reset loop, not a tracking fault; real tracking
+error is ~1.7 deg mean), imitation exp coeff 20->2 (dead gradient), reference amplitude scaling
+full at 0.04 m/s, DeepMimic-style Reference State Initialization (0.5 of episodes spawn mid-gait,
+actuator pipeline aligned to the RSI pose or the PD yanks the leg back), and finally an
+amp-gated swing-phase contact penalty (-2/s per planted foot) after GUI review showed the policy
+farming lift rewards by VIBRATING its feet. End state of v5: tracks ~12 cm/s commands, air-time
+trend improved but no confirmed sustained swings in telemetry -- GUI review pending. Remaining
+levers if still shuffling: heavier stick (-5), stick-vs-alive rebalance, or accepting shuffle
+locomotion for the teacher and revisiting gait at the student/sim2real stage.

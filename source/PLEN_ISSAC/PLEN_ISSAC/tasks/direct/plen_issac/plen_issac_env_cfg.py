@@ -103,8 +103,10 @@ class EventCfg:
             # Restored to the original magnitudes (were halved to 0.15/0.005 for stage-1) after
             # validation-4 achieved 18 s standing under the halved pushes -- first DR ramp-up step
             # toward stage 2 (user-requested 2026-07-11).
-            "force_range": (-0.3, 0.3),
-            "torque_range": (-0.01, 0.01),
+            # gait-acquisition setting (2026-07-12): 0.3 N -> 0.1 N -- a mid-swing shove is
+            # disproportionately fatal and inflates the swing-risk premium; ramp back after walking.
+            "force_range": (-0.1, 0.1),
+            "torque_range": (-0.004, 0.004),
         },
     )
 
@@ -229,10 +231,10 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # gait clock (for the Phase 3 "contact state" reward's target-contact-flag signal and privileged
     # "target feet contact flags" obs term) -- a simple fixed-frequency alternating trot/walk-in-place
     # phase clock, not a learned/curriculum gait; revisit if Phase 6 shows this is too rigid a prior.
-    gait_cycle_time_s = 0.8  # was 0.5: a 0.25 s swing is un-executable through the actuator chain
-    # (EMA lag ~0.15 s + 3-deg backlash re-crossed on every swing reversal + slew limit), so the
-    # anti-skate run could only micro-hop (air_time pinned ~-0.17, never approaching positive).
-    # 0.8 s cycle = 0.4 s swings: executable with margin over the (reduced) actuation lag.
+    gait_cycle_time_s = 1.58  # MUST equal the official Walk_Forward keyframe loop duration
+    # (frames 2-7 sum to 1.58 s): the clock now indexes the imitation reference table as well as
+    # the contact-state/air-time targets. History: 0.5 (swings shorter than the actuation lag)
+    # -> 0.8 (executable) -> 1.58 (the real robot's own stride period).
 
     ##
     # Reward weights -- Katayama et al. (2504.00614) Table III, transcribed as given except where
@@ -287,27 +289,36 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     rew_action_smoothness = -0.01  # (a_t - 2a_{t-1} + a_{t-2})^2 -- paper's table has a typo-looking
     # "- 2a_{t-1} - a_{t-2}" (should be the standard 2nd-order-difference "+"); implemented as the
     # standard finite-difference form, per Katayama's own eq. reference to the well-known pattern.
-    rew_termination = -50.0  # 1_termination -- NOT dt-scaled. History: -200 (paper) -> -50
-    # (stage-1, proven) -> -100 (stage-2 attempts 1-3, balance never re-consolidated) -> back to
-    # -50. Raise only after walking works.
+    rew_termination = -30.0  # 1_termination -- NOT dt-scaled. History: -200 (paper) -> -50
+    # (stage-1, proven) -> -100 (stage-2 attempts 1-3, failed) -> -50 -> -30 (2026-07-12): with
+    # the swing-contact stick in place, attempting swings must be cheap; raise back once walking.
     # Stage-1 (learn-to-balance) additions, NOT in the paper's Table III:
-    rew_alive = 5.0  # +5/s while upright. Stage-2 attempts 1-3 lowered this to 2.0 ("let tracking
-    # compete") and balance never re-consolidated; restored to the stage-1-proven value. Walking
-    # incentive comes from tracking/gait terms accruing ON TOP of alive, not from starving alive.
+    rew_alive = 4.0  # +4/s while upright. History: 5 (stage-1) -> 2 (attempts 1-3, balance broke)
+    # -> 5 -> 4 (2026-07-12, with swing-contact stick): trim the standing annuity slightly so a
+    # fall costs less future stream -- swing attempts get cheaper without re-breaking balance.
     rew_hip_yaw = -2.0  # sum(hip_yaw^2) -- suppresses the observed ±90° foot-splay exploit.
-    # Reference-gait imitation (2026-07-11, NOT in the paper -- see the env-code comment for the
-    # full rationale): exp(-coeff * sum((qJ - q_ref(phase))^2)), reference amplitudes from the
-    # scripted-gait probe's best surviving pattern, scaled linearly with |commanded v_x| up to
-    # `imitation_full_speed` (zero command => reference is the default standing pose).
-    rew_gait_imitation = 0.0  # DISABLED (2026-07-11): the sinusoid reference's joint signs were
-    # never validated against the URDF conventions (GUI calibration deferred by user) -- an
-    # unvalidated reference at weight 2 pulls toward a possibly wrong-signed pattern. Re-enable
-    # with a sign-calibrated (ideally official-keyframe) reference. Code path stays warm.
-    imitation_exp_coeff = 20.0
-    imitation_roll_amp = 0.06  # [rad] hip+ankle roll weight-shift sway
-    imitation_swing_amp = 0.04  # [rad] forward swing component
-    imitation_lift_amp = 0.08  # [rad] knee-lift component
-    imitation_full_speed = 0.1  # [m/s] |cmd_vx| at which the reference reaches full amplitude
+    # Reference-gait imitation (2026-07-11, NOT in the paper -- pure-RL provably converges to a
+    # planted-feet shuffle on this plant, see NOTES_INSTALL "stage-2 findings"): exp(-coeff *
+    # sum((qJ - q_ref(phase))^2)) against PLEN2's OFFICIAL Walk_Forward keyframe cycle
+    # (motions/46_Walk_Forward.json), sign-calibrated to URDF conventions by static-FK scoring
+    # (env._build_gait_ref_table). Reference scales linearly with |commanded v_x| up to
+    # `imitation_full_speed` (zero command => reference = default standing pose).
+    rew_swing_contact = -2.0  # per foot planted during its clock-swing phase, x amp gate (see
+    # env code 2026-07-12): the anti-shuffle STICK -- carrots alone got farmed by foot vibration.
+    rew_gait_imitation = 4.0  # 2.0 -> 4.0 with RSI (2026-07-12): full reference-tracking now pays
+    # as much as staying alive, so committing to the gait beats crouch-mimicking it.
+    # Reference State Initialization: fraction of episodes that spawn mid-gait in the
+    # (speed-scaled) reference pose at a random phase -- see _reset_idx.
+    rsi_probability = 0.5
+    imitation_exp_coeff = 2.0  # was 20: exp(-20*err^2) is ~0 once the (speed-scaled) reference
+    # diverges >~0.3 rad from the pose -- the gradient DIED exactly when the reference started
+    # asking for walking (measured: imitate 0.23 -> 0.05 as cmd_scale grew). Same failure shape
+    # as the lin_vel coeff-1000 bug. 2.0 keeps gradient alive across the full mismatch range
+    # (worst-case err^2 sum ~1.5-2 -> exp(-3..-4), mid-range ~0.25 -> exp(-0.5)=0.6).
+    imitation_full_speed = 0.04  # [m/s] |cmd_vx| at which the reference reaches full amplitude.
+    # Was 0.1: at walk-v2's curriculum pace the reference never asked for more than ~30% gait
+    # amplitude (~6 mm lifts) within a 1500-iter run -- full-amplitude walking demand sat beyond
+    # the ramp horizon. 0.04 puts full gait at the proposal's ~4-5 cm/s target speed.
 
     # target standing height [m] for the "base height" reward -- matches the measured zero-pose
     # standing height (feet on ground), same as init_state.pos z in assets/plen.py.

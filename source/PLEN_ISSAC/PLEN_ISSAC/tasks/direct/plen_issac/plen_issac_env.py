@@ -35,20 +35,13 @@ class PlenIssacEnv(DirectRLEnv):
             [i for i, n in enumerate(_leg_names) if n in ("rb_servo_r_hip", "lb_servo_l_hip")],
             dtype=torch.long, device=self.device,
         )
-        # local (within the 12-leg-joint vector) indices for the reference-gait imitation term
-        # (see _get_rewards): the scripted weight-shift+swing pattern that survived ~3 open-loop
-        # gait cycles in the 2026-07-11 feasibility probe, phase-locked to the gait clock.
-        def _local(name: str) -> int:
-            return _leg_names.index(name)
-        self._ref_joints = {
-            n: _local(n) for n in (
-                "r_hip_r_thigh", "l_hip_l_thigh",    # hip roll (world +x at zero pose)
-                "r_ankle_r_foot", "l_ankle_l_foot",  # ankle roll (world -x at zero pose)
-                "r_thigh_r_knee", "l_thigh_l_knee",  # proximal knee pitch
-                "r_knee_r_shin", "l_knee_l_shin",    # distal knee pitch
-                "r_shin_r_ankle", "l_shin_l_ankle",  # ankle pitch
-            )
-        }
+        # Reference-gait imitation table (see _get_rewards): PLEN2's OFFICIAL Walk_Forward
+        # keyframes (motions/46_Walk_Forward.json, loop frames 2-7 = one 1.58 s stride cycle),
+        # converted to URDF joint conventions. Signs calibrated 2026-07-11 by static-FK scoring
+        # (per-joint world-axis normalization -- URDF pitch axes ALTERNATE within a leg -- then
+        # s_pitch=-1, s_roll=-1, right-side value mirror; winner shows clean alternating
+        # 2 cm lifts + 4 cm strides in FK). cfg.gait_cycle_time_s must equal the cycle length.
+        self._gait_ref_table = self._build_gait_ref_table(_leg_names)
 
         self._torso_body_id, _ = self.contact_sensor.find_bodies("torso")
         l_foot_id, _ = self.contact_sensor.find_bodies("l_foot")
@@ -117,7 +110,7 @@ class PlenIssacEnv(DirectRLEnv):
         self._episode_sums = {
             key: torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
             for key in [
-                "alive", "hip_yaw", "gait_imitation",
+                "alive", "hip_yaw", "gait_imitation", "swing_contact",
                 "lin_vel_tracking", "ang_vel_tracking", "base_rotation", "base_height",
                 "lin_vel_penalty", "ang_vel_penalty", "contact_state", "feet_air_time",
                 "feet_clearance", "stance_feet_slip", "feet_distance", "knee_distance",
@@ -149,6 +142,72 @@ class PlenIssacEnv(DirectRLEnv):
 
         light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
         light_cfg.func("/World/Light", light_cfg)
+
+    def _build_gait_ref_table(self, leg_names: list[str], n_samples: int = 160) -> torch.Tensor:
+        """(n_samples, 12) joint-offset table for one Walk_Forward stride cycle, URDF conventions.
+
+        Linear interpolation between the loop keyframes (2-7), cyclic. Values are offsets from
+        the default pose [rad]; sampled by gait phase in _get_rewards.
+        """
+        import json
+        from pathlib import Path
+
+        motion_path = Path(__file__).resolve().parents[4] / "motions" / "46_Walk_Forward.json"
+        frames = json.load(open(motion_path))["frames"]
+        loop = [f for f in frames if 2 <= f["@index"] <= 7]
+        durations = [f["transition_time_ms"] / 1000.0 for f in loop]
+        cycle = sum(durations)
+        # device -> (URDF joint, net multiplier). Two-pass FK calibration (2026-07-11):
+        # PITCH: s=-1 with right-side value mirror (validated by alternating 2 cm lifts /
+        #   4 cm strides + knees bending into their asymmetric-limit wide side).
+        # ROLL: s=+1 with NO mirror (validated by feet never crossing, min separation 0.031 m,
+        #   and both feet swaying together +-4 cm = weight shift; mirrored rolls scissor the
+        #   legs into each other -- the "legs cross" seen in the GUI).
+        # Net per-device multiplier = s_group / world_axis_sign * (pitch-only right mirror).
+        dev2j = {
+            "left_thigh_yaw": ("lb_servo_l_hip", 1.0),
+            "right_thigh_yaw": ("rb_servo_r_hip", 1.0),
+            "left_thigh_roll": ("l_hip_l_thigh", 1.0),
+            "right_thigh_roll": ("r_hip_r_thigh", 1.0),
+            "left_thigh_pitch": ("l_thigh_l_knee", -1.0),
+            "right_thigh_pitch": ("r_thigh_r_knee", -1.0),
+            "left_knee_pitch": ("l_knee_l_shin", -1.0),
+            "right_knee_pitch": ("r_knee_r_shin", -1.0),
+            "left_foot_pitch": ("l_shin_l_ankle", 1.0),
+            "right_foot_pitch": ("r_shin_r_ankle", 1.0),
+            "left_foot_roll": ("l_ankle_l_foot", -1.0),
+            "right_foot_roll": ("r_ankle_r_foot", -1.0),
+        }
+        # keyframe matrix (n_frames, 12) in leg-local joint order
+        n_frames = len(loop)
+        kf = torch.zeros(n_frames, 12)
+        for fi, f in enumerate(loop):
+            vals = {o["device"]: o["value"] for o in f["outputs"]}
+            for dev, (jname, mult) in dev2j.items():
+                kf[fi, leg_names.index(jname)] = vals[dev] * math.pi / 1800.0 * mult
+        # cyclic linear interpolation: frame fi's pose is reached at cumulative time end[fi]
+        ends = torch.cumsum(torch.tensor(durations), dim=0)
+        table = torch.zeros(n_samples, 12)
+        for s in range(n_samples):
+            t = (s / n_samples) * cycle
+            fi = int(torch.searchsorted(ends, torch.tensor(t), right=True).item()) % n_frames
+            t0 = 0.0 if fi == 0 else ends[fi - 1].item()
+            a = (t - t0) / durations[fi]
+            prev = kf[fi - 1] if fi > 0 else kf[-1]
+            table[s] = prev + a * (kf[fi] - prev)
+        table = table.to(self.device)
+        # Clamp into the URDF joint limits (with margin): the official knee keyframes peak at
+        # 1.056 rad vs the URDF's 0.9 limit, and several limits are asymmetric (e.g. thigh roll
+        # -1.5..+0.15) -- unclamped, those channels pin at their limits ("all angles at max",
+        # observed in the GUI 2026-07-11). Flattening the brief peaks is acceptable for a
+        # reference; table entries are offsets from the default pose, so shift by default first.
+        limits = self.robot.data.joint_pos_limits[0, self._leg_dof_idx, :]  # (12, 2) lo/hi
+        default = self._default_leg_joint_pos[0]  # (12,)
+        margin = 0.02
+        lo = limits[:, 0] - default + margin
+        hi = limits[:, 1] - default - margin
+        table = torch.clamp(table, min=lo.unsqueeze(0), max=hi.unsqueeze(0))
+        return table
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._previous_previous_actions = self._previous_actions.clone()
@@ -318,6 +377,16 @@ class PlenIssacEnv(DirectRLEnv):
             torch.sum((actual_contact == target_contact).float(), dim=1) * cfg.rew_contact_state * dt
         )
 
+        # -- swing-phase contact penalty (2026-07-12): the STICK the reward set lacked. Every
+        # carrot payable by a momentary lift got farmed by foot-vibration (GUI-confirmed twice);
+        # a sustained swing was never worth the fall risk. Charging for a planted foot during its
+        # clock-swing phase makes the shuffle strictly costly -- and vibration doesn't escape it,
+        # since a vibrating foot still registers contact on most policy steps. Scaled by commanded
+        # speed (amp), so zero-command standing is never punished.
+        amp_gate = torch.clamp(torch.abs(self._commands[:, 0]) / cfg.imitation_full_speed, max=1.0)
+        swing_contact = torch.sum(actual_contact * (1.0 - target_contact), dim=1)
+        r_swing_contact = swing_contact * amp_gate * cfg.rew_swing_contact * dt
+
         first_contact = self.contact_sensor.compute_first_contact(dt)[:, self._feet_body_ids]
         last_air_time = self.contact_sensor.data.last_air_time[:, self._feet_body_ids]
         r_feet_air_time = (
@@ -394,29 +463,17 @@ class PlenIssacEnv(DirectRLEnv):
 
         # -- reference-gait imitation (2026-07-11): every pure-RL run converged to a planted-feet
         # shuffle because the states between shuffle and gait (weight shifted, one foot airborne)
-        # are fall-prone -- exploration dies in that valley. The scripted probe proved a
-        # weight-shift gait IS executable (~3 open-loop cycles), so track its joint pattern,
-        # amplitude-scaled by commanded speed (zero command => reference = default pose = stand).
-        # Deviation from Katayama's pure-RL recipe, forced by MG90S-class actuator dynamics.
-        ph = 2.0 * math.pi * self._gait_phase  # right foot swings for phase in [0, 0.5)
-        sway = torch.sin(ph)
+        # are fall-prone -- exploration dies in that valley. Track PLEN2's OFFICIAL Walk_Forward
+        # keyframe cycle (sign-calibrated; see _build_gait_ref_table), amplitude-scaled by
+        # commanded speed (zero command => reference = default pose = stand). Deviation from
+        # Katayama's pure-RL recipe, forced by MG90S-class actuator dynamics.
+        n_samples = self._gait_ref_table.shape[0]
+        idx = self._gait_phase * n_samples
+        i0 = idx.long().clamp(max=n_samples - 1)
+        i1 = (i0 + 1) % n_samples
+        frac = (idx - i0.float()).unsqueeze(-1)
+        ref = self._gait_ref_table[i0] * (1.0 - frac) + self._gait_ref_table[i1] * frac
         amp = torch.clamp(torch.abs(self._commands[:, 0]) / cfg.imitation_full_speed, max=1.0)
-        r_lift = torch.clamp(sway, min=0.0) * cfg.imitation_lift_amp
-        l_lift = torch.clamp(-sway, min=0.0) * cfg.imitation_lift_amp
-        r_fwd = cfg.imitation_swing_amp * torch.sin(ph - math.pi / 2) * torch.where(r_lift > 0, 1.0, 0.3)
-        l_fwd = cfg.imitation_swing_amp * torch.sin(ph + math.pi / 2) * torch.where(l_lift > 0, 1.0, 0.3)
-        ref = torch.zeros_like(joint_pos_rel)
-        RJ = self._ref_joints
-        ref[:, RJ["r_hip_r_thigh"]] = cfg.imitation_roll_amp * sway
-        ref[:, RJ["l_hip_l_thigh"]] = cfg.imitation_roll_amp * sway
-        ref[:, RJ["r_ankle_r_foot"]] = cfg.imitation_roll_amp * sway  # "+hip" variant B of the probe
-        ref[:, RJ["l_ankle_l_foot"]] = cfg.imitation_roll_amp * sway
-        ref[:, RJ["r_thigh_r_knee"]] = r_fwd + r_lift
-        ref[:, RJ["r_knee_r_shin"]] = -2.0 * r_lift
-        ref[:, RJ["r_shin_r_ankle"]] = r_lift - r_fwd
-        ref[:, RJ["l_thigh_l_knee"]] = l_fwd + l_lift
-        ref[:, RJ["l_knee_l_shin"]] = -2.0 * l_lift
-        ref[:, RJ["l_shin_l_ankle"]] = l_lift - l_fwd
         ref = ref * amp.unsqueeze(-1)
         imitation_err = torch.sum(torch.square(joint_pos_rel - ref), dim=1)
         r_gait_imitation = (
@@ -437,6 +494,7 @@ class PlenIssacEnv(DirectRLEnv):
             "lin_vel_penalty": r_lin_vel_penalty,
             "ang_vel_penalty": r_ang_vel_penalty,
             "contact_state": r_contact_state,
+            "swing_contact": r_swing_contact,
             "feet_air_time": r_feet_air_time,
             "feet_clearance": r_feet_clearance,
             "stance_feet_slip": r_stance_feet_slip,
@@ -526,8 +584,40 @@ class PlenIssacEnv(DirectRLEnv):
 
         # joint state: default pose (zero pose, all 18 joints -- arms included, held by their
         # own high-stiffness actuator group)
-        joint_pos = self.robot.data.default_joint_pos[env_ids]
+        joint_pos = self.robot.data.default_joint_pos[env_ids].clone()
         joint_vel = self.robot.data.default_joint_vel[env_ids]
+
+        # Reference State Initialization (DeepMimic RSI, 2026-07-12): start a fraction of episodes
+        # MID-GAIT in the (speed-scaled) reference pose at a random phase. Without this the policy
+        # crouch-mimics the reference but never lifts a foot -- swing states are fall-risky and
+        # exploration refuses to enter them (walk v2/v3: imitate ~0.5-0.9, air_time never positive).
+        # RSI makes the policy EXPERIENCE swing states from step 0, so it learns they are
+        # recoverable and the value function propagates through the whole gait cycle.
+        rsi_mask = torch.rand(num_reset, device=self.device) < self.cfg.rsi_probability
+        if rsi_mask.any():
+            rsi_env_ids = env_ids[rsi_mask] if torch.is_tensor(env_ids) else torch.tensor(
+                env_ids, device=self.device
+            )[rsi_mask]
+            phase = torch.rand(len(rsi_env_ids), device=self.device)
+            self._gait_phase[rsi_env_ids] = phase
+            n_s = self._gait_ref_table.shape[0]
+            tbl_idx = (phase * n_s).long().clamp(max=n_s - 1)
+            amp = torch.clamp(
+                torch.abs(self._commands[rsi_env_ids, 0]) / self.cfg.imitation_full_speed, max=1.0
+            )
+            rows = rsi_mask.nonzero(as_tuple=True)[0]
+            cols = torch.as_tensor(self._leg_dof_idx, device=self.device)
+            rsi_leg_pos = (
+                joint_pos[rows[:, None], cols[None, :]]
+                + self._gait_ref_table[tbl_idx] * amp.unsqueeze(-1)
+            )
+            joint_pos[rows[:, None], cols[None, :]] = rsi_leg_pos
+            # align the whole actuator pipeline with the RSI pose, else the PD yanks the leg
+            # back toward default on the first substeps and knocks the robot over
+            self._target_joint_pos[rsi_env_ids] = rsi_leg_pos
+            self._processed_joint_pos[rsi_env_ids] = rsi_leg_pos
+            self._servo_target[rsi_env_ids] = rsi_leg_pos
+            self._delay_buffer[rsi_env_ids] = rsi_leg_pos.unsqueeze(1)
 
         # base pose: default root state + small xy/yaw jitter. Mass/friction/COM/actuator-gain
         # randomization (Table IV) is handled by the EventManager (see EventCfg) during
