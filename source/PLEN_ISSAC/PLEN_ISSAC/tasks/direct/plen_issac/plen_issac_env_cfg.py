@@ -42,8 +42,11 @@ class EventCfg:
         mode="reset",
         params={
             "asset_cfg": SceneEntityCfg("robot"),
-            "static_friction_range": (0.1, 1.0),
-            "dynamic_friction_range": (0.1, 1.0),
+            # Anti-skate (2026-07-11): floors raised from 0.1 -- attempt 4 learned to track
+            # commands by shuffle-sliding, which a 0.1-friction floor makes physically cheap.
+            # Real deployment surfaces (desk/carpet) are high-friction; sliding must not pay.
+            "static_friction_range": (0.4, 1.0),
+            "dynamic_friction_range": (0.3, 0.9),
             "restitution_range": (0.0, 0.1),
         },
     )
@@ -183,18 +186,25 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     system_delay_max_steps = 10
 
     # action processing
-    action_scale = 0.15  # [rad], scales raw policy output before adding to default joint pos.
-    # Was 0.5: with init_noise_std=1.0 that meant exploration randomly offset every leg joint by
-    # ~±0.5 rad (±28°) per 100 Hz step -- so violent the policy never saw a "hold still and survive"
-    # trajectory (trained survival ~0.5 s never beat the no-policy passive stand_check's 0.65-0.88 s).
-    # 0.15 rad (~8.6°) of authority is plenty for balance corrections; revisit for stage-2 gait.
+    action_scale = 0.25  # [rad], scales raw policy output before adding to default joint pos.
+    # History: 0.5 (too violent for stage-1 exploration -- ±28°/step jitter) -> 0.15 (stage-1
+    # balance, proven) -> 0.25 for stage-2 gait: 0.15 rad through the leg geometry gave only
+    # ~1.5 cm strides, mechanically cramping real swings. 0.25 rad ≈ 14° of authority with
+    # init_noise_std=0.5 keeps exploration jitter moderate (~7°).
     # EMA low-pass filter on the PD target, applied every physics substep (1000 Hz) per paper eq. 1:
     # q_cmd(t) = ema_alpha * q_cmd(t-1) + (1 - ema_alpha) * a(t).
-    ema_alpha = 0.8
+    ema_alpha = 0.6  # was 0.8 (paper). At 100 Hz, 0.8 adds ~0.15 s of command lag -- more than half
+    # a 0.25 s gait swing, a key reason no run produced foot lifts. 0.6 halves the lag; the real
+    # control software's filter strength is a deployment choice we control, so this is not a
+    # sim-fidelity loss. Revisit with Phase 5b system-ID data.
 
     # Phase 5a: synthetic MG90S actuator proxy (backlash deadband + slew-rate limit), applied after
     # the EMA filter -- see actuators/mg90s_proxy.py. Placeholder pending Phase 5b's real system ID.
-    actuator_proxy: Mg90sProxyCfg = Mg90sProxyCfg()
+    # deadband halved from the 3-deg default (2026-07-11): 3 deg is re-crossed on EVERY swing
+    # reversal, eating ~6 deg per step cycle -- with 0.15 rad action authority that made real
+    # swings un-executable. 1.5 deg is within the cheap-servo backlash spec range (1-5 deg);
+    # Phase 5b's system ID will measure the true value.
+    actuator_proxy: Mg90sProxyCfg = Mg90sProxyCfg(deadband_rad=0.0262)
 
     # velocity command ranges [m/s, m/s, rad/s] -- PLEN2 is a ~1kg mini-biped targeting ~5cm/s per
     # the research proposal's expected results, so ranges are deliberately small vs. Legged-Gym-
@@ -219,7 +229,10 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # gait clock (for the Phase 3 "contact state" reward's target-contact-flag signal and privileged
     # "target feet contact flags" obs term) -- a simple fixed-frequency alternating trot/walk-in-place
     # phase clock, not a learned/curriculum gait; revisit if Phase 6 shows this is too rigid a prior.
-    gait_cycle_time_s = 0.5
+    gait_cycle_time_s = 0.8  # was 0.5: a 0.25 s swing is un-executable through the actuator chain
+    # (EMA lag ~0.15 s + 3-deg backlash re-crossed on every swing reversal + slew limit), so the
+    # anti-skate run could only micro-hop (air_time pinned ~-0.17, never approaching positive).
+    # 0.8 s cycle = 0.4 s swings: executable with margin over the (reduced) actuation lag.
 
     ##
     # Reward weights -- Katayama et al. (2504.00614) Table III, transcribed as given except where
@@ -237,16 +250,22 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     rew_base_height = -0.2  # (min(hz-h_target,0))^2
     rew_lin_vel_penalty = -0.1  # v_z^2
     rew_ang_vel_penalty = -0.2  # w_x,y^2
-    rew_contact_state = 0.3  # 1((Fz>0.1) == target contact flag)
-    rew_feet_air_time = 1.0  # (last_air_time - threshold) * first_contact, Legged Gym convention
+    rew_contact_state = 2.5  # 1((Fz>0.1) == target contact flag). Paper 0.3 -> 1.0 (anti-skate)
+    # -> 2.5 (fresh-run config, 2026-07-11): every resumed policy kept skating, so on the fresh
+    # run the clock must shape behavior from iteration 0 -- perfect gait pays +5/s, the same as
+    # the alive stream, while a planted-feet shuffle collects only half.
+    rew_feet_air_time = 2.0  # (last_air_time - threshold) * first_contact, Legged Gym convention.
+    # Doubled from 1.0 (anti-skate): a clock-perfect step earns (0.25-0.2)*2 = 0.1 per touchdown.
     # Threshold history: the ANYmal-derived 0.5 s was hardcoded while the gait clock's cycle is
     # 0.5 s => a PERFECT clock-following step (0.25 s swing) scored (0.25-0.5) = NEGATIVE on every
     # touchdown -- stepping was mathematically punished, and every policy across stage-2 attempts
     # 1-3 kept both feet on the ground (confirmed visually in the GUI). 0.2 s sits just under the
     # clock's swing duration so a proper step earns a positive bonus.
     feet_air_time_threshold = 0.2
-    rew_feet_clearance = 0.2  # 1(zmin < z_swing < zmax) during swing phase
-    rew_stance_feet_slip = -0.1  # foot v_xy^2 + w_z^2 while in (target) stance
+    rew_feet_clearance = 0.5  # 1(zmin < z_swing < zmax) during swing phase. 0.2 -> 0.5 with the
+    # fresh-run anti-skate push: pays only when a foot is actually lifted into the clearance band.
+    rew_stance_feet_slip = -0.3  # foot v_xy^2 + w_z^2 while in (target) stance. 3x the paper's
+    # -0.1 (anti-skate): attempt 4's shuffle only cost ~-0.39/s at -0.1 -- cheaper than stepping.
     # Corrected direction vs. the paper's literal `exp(min(d-0.05,0))` transcription -- as literally
     # written that formula is CONSTANT (-2.0) for any distance >= the 0.05m margin and *smaller* in
     # magnitude as distance shrinks toward 0, i.e. backwards from the paper's own stated purpose
@@ -276,14 +295,31 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # compete") and balance never re-consolidated; restored to the stage-1-proven value. Walking
     # incentive comes from tracking/gait terms accruing ON TOP of alive, not from starving alive.
     rew_hip_yaw = -2.0  # sum(hip_yaw^2) -- suppresses the observed ±90° foot-splay exploit.
+    # Reference-gait imitation (2026-07-11, NOT in the paper -- see the env-code comment for the
+    # full rationale): exp(-coeff * sum((qJ - q_ref(phase))^2)), reference amplitudes from the
+    # scripted-gait probe's best surviving pattern, scaled linearly with |commanded v_x| up to
+    # `imitation_full_speed` (zero command => reference is the default standing pose).
+    rew_gait_imitation = 0.0  # DISABLED (2026-07-11): the sinusoid reference's joint signs were
+    # never validated against the URDF conventions (GUI calibration deferred by user) -- an
+    # unvalidated reference at weight 2 pulls toward a possibly wrong-signed pattern. Re-enable
+    # with a sign-calibrated (ideally official-keyframe) reference. Code path stays warm.
+    imitation_exp_coeff = 20.0
+    imitation_roll_amp = 0.06  # [rad] hip+ankle roll weight-shift sway
+    imitation_swing_amp = 0.04  # [rad] forward swing component
+    imitation_lift_amp = 0.08  # [rad] knee-lift component
+    imitation_full_speed = 0.1  # [m/s] |cmd_vx| at which the reference reaches full amplitude
 
     # target standing height [m] for the "base height" reward -- matches the measured zero-pose
     # standing height (feet on ground), same as init_state.pos z in assets/plen.py.
     base_height_target = 0.16
     # swing-foot clearance range [m] above ground for the "feet clearance" reward -- placeholder,
     # tune once Phase 6 shows what gait height is actually achievable.
-    feet_clearance_min = 0.005
-    feet_clearance_max = 0.03
+    # Lift-ramp baseline CORRECTED (2026-07-11): these are FOOT-ORIGIN heights, and the foot body
+    # origin sits ~0.020 m above the sole -- the earlier 0.005 baseline meant the ramp was fully
+    # saturated while standing (the "clearance" reward was free money for planted feet).
+    feet_clearance_min = 0.022  # just above the measured at-rest foot-origin height (0.020)
+    feet_clearance_target = 0.04  # ramp saturates at ~2 cm of TRUE lift
+    feet_clearance_max = 0.03  # kept for reference/obs; the reward ramp no longer uses it
     # minimum safe separation [m] for the feet/knee/foot-knee proximity penalties.
     # Stage-2 retune from measured default-stance geometry (2026-07-11, 1-env settle probe):
     # natural foot-origin distance is 0.032 m and knee distance 0.066 m -- the old 0.05 margins

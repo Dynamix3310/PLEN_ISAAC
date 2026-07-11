@@ -290,3 +290,52 @@ it, the plant (not the reward) is usually the problem.
   exploration noise (≈0.9°/step reaches the plant vs the 3° deadband). Didn't block stage-1
   balance (sustained offsets pass through), but keep in mind if stage-2 gait learning stalls.
 
+---
+
+## Phase 6 stage-2 findings (2026-07-11) — command tracking works; PURE-RL FOOT-LIFT DOES NOT
+
+Where stage 2 landed after ~8 training runs (300–1500 iters each; configs in git history around
+commit 3f270f9 and the working tree):
+
+### What works (validated, committed)
+- **Per-env adaptive command curriculum** (`_reset_idx`): commands scale ×1.25 per survived
+  episode / ×0.9 per fall, in [0.05, 1]. Balance never sacrificed; attempt 4 reached
+  cmd_scale 0.667 (~13 cm/s x-commands) with ep_len ~1550 and rare falls.
+- Gait-executability fixes: gait clock 0.5→0.8 s (0.25 s swings were shorter than the actuation
+  lag), EMA 0.8→0.6, backlash deadband 3°→1.5°, lin_vel_tracking coeff →50, joint_acc −1e-8.
+- Anti-skate physics: friction floors 0.4/0.3 (was 0.1), stance-slip −0.3, contact-clock 2.5.
+
+### The negative result (consistent across FOUR fresh runs)
+The policy always converges to **balance + shuffle-skate**: it tracks commands by sliding,
+feet never leave the ground. Reward-side levers exhausted, each individually verified live:
+continuous true-lift gradient (clearance ramp above the real 0.020 m foot-origin rest height —
+the naive 0.005 baseline pays full credit for standing, beware), air-time bonus with executable
+0.2 s threshold, clock rewards at survival-parity (perfect gait +5/s = alive). `contact_state`
+has a hard **shuffle ceiling of half the max** (planted feet match an alternating clock 50% of
+the time) — only contact above that ceiling plus positive air_time proves stepping.
+**Mechanism**: between shuffle and gait lies a valley of fall-prone states (weight shifted, one
+foot airborne); PPO exploration dies there and retreats. RND (any weight) doesn't cross it —
+standing is the least novel state, so RND actually fights balance (measured: intrinsic ~3× the
+alive signal at weight 2.0 → balance never consolidated; 0.3 is tolerable).
+
+### Feasibility probes (the useful method: open-loop scripts, no learning)
+- Hand-rolled weight-shift gait: best variant survives ~2.6 s / ~3 cycles with 1.5 cm lifts →
+  stepping is *mechanically possible* but marginal open-loop.
+- **Official PLEN2 Walk_Forward keyframes downloaded** to `source/PLEN_ISSAC/motions/`
+  (46_Walk_Forward.json; 0.1-deg units, loop frames 2–7 = 1.58 s cycle, entry frames 0–1).
+  Open-loop playback falls in ~0.25 s under all 8 blind sign-convention guesses — **the
+  device→URDF joint SIGN calibration is the open item** (URDF left/right axes are mirrored;
+  blind sweeps insufficient). A fixed-base "hanging rig" GUI calibration script exists
+  (`$CLAUDE_JOB_DIR/tmp/official_walk_calibrate.py` pattern: fix_root_link=True + spawn at
+  0.35 m — NOTE: zero-gravity float does NOT work, PhysX deactivates the articulation and
+  ignores drive targets).
+- An imitation reward term exists in the env (`rew_gait_imitation`, exp(-20·Σ(q−q_ref)²),
+  speed-scaled) but is **disabled (weight 0)** until a sign-calibrated reference exists.
+
+### Recommended next step
+GUI-calibrate the official keyframes' signs (10 min of human watching), convert them to the
+imitation reference (match `gait_cycle_time_s` to the keyframes' 1.58 s cycle), re-enable
+`rew_gait_imitation`, and rerun — the DeepMimic-style pattern: reference supplies the motion
+shape RL can't find, RL supplies the feedback the open-loop script lacks. This deviates from
+Katayama's pure-RL recipe; document it as such in the research write-up.
+

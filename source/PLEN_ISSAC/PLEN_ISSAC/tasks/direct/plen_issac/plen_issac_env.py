@@ -35,6 +35,20 @@ class PlenIssacEnv(DirectRLEnv):
             [i for i, n in enumerate(_leg_names) if n in ("rb_servo_r_hip", "lb_servo_l_hip")],
             dtype=torch.long, device=self.device,
         )
+        # local (within the 12-leg-joint vector) indices for the reference-gait imitation term
+        # (see _get_rewards): the scripted weight-shift+swing pattern that survived ~3 open-loop
+        # gait cycles in the 2026-07-11 feasibility probe, phase-locked to the gait clock.
+        def _local(name: str) -> int:
+            return _leg_names.index(name)
+        self._ref_joints = {
+            n: _local(n) for n in (
+                "r_hip_r_thigh", "l_hip_l_thigh",    # hip roll (world +x at zero pose)
+                "r_ankle_r_foot", "l_ankle_l_foot",  # ankle roll (world -x at zero pose)
+                "r_thigh_r_knee", "l_thigh_l_knee",  # proximal knee pitch
+                "r_knee_r_shin", "l_knee_l_shin",    # distal knee pitch
+                "r_shin_r_ankle", "l_shin_l_ankle",  # ankle pitch
+            )
+        }
 
         self._torso_body_id, _ = self.contact_sensor.find_bodies("torso")
         l_foot_id, _ = self.contact_sensor.find_bodies("l_foot")
@@ -103,7 +117,7 @@ class PlenIssacEnv(DirectRLEnv):
         self._episode_sums = {
             key: torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
             for key in [
-                "alive", "hip_yaw",
+                "alive", "hip_yaw", "gait_imitation",
                 "lin_vel_tracking", "ang_vel_tracking", "base_rotation", "base_height",
                 "lin_vel_penalty", "ang_vel_penalty", "contact_state", "feet_air_time",
                 "feet_clearance", "stance_feet_slip", "feet_distance", "knee_distance",
@@ -313,10 +327,18 @@ class PlenIssacEnv(DirectRLEnv):
 
         feet_pos_w = self.robot.data.body_pos_w[:, self._feet_body_ids_robot, :]  # (N, 2, 3) [l,r]
         feet_height = feet_pos_w[:, :, 2]
-        in_clearance_range = (feet_height > cfg.feet_clearance_min) & (feet_height < cfg.feet_clearance_max)
         is_swing = target_contact < 0.5
+        # Continuous lift shaping (was a 5-30 mm band INDICATOR): the indicator -- like every other
+        # stepping term -- gave zero gradient until a foot was already lifted, so PPO had no slope
+        # toward stepping and every run settled into a planted-feet shuffle. A linear ramp from the
+        # stance height to the clearance target pays from the first millimeter of lift.
+        lift_frac = torch.clamp(
+            (feet_height - cfg.feet_clearance_min)
+            / (cfg.feet_clearance_target - cfg.feet_clearance_min),
+            min=0.0, max=1.0,
+        )
         r_feet_clearance = (
-            torch.sum((in_clearance_range & is_swing).float(), dim=1) * cfg.rew_feet_clearance * dt
+            torch.sum(lift_frac * is_swing.float(), dim=1) * cfg.rew_feet_clearance * dt
         )
 
         feet_lin_vel = self.robot.data.body_lin_vel_w[:, self._feet_body_ids_robot, :2]  # (N, 2, 2) xy
@@ -370,12 +392,44 @@ class PlenIssacEnv(DirectRLEnv):
         hip_yaw_rel = joint_pos_rel[:, self._hip_yaw_local]
         r_hip_yaw = torch.sum(torch.square(hip_yaw_rel), dim=1) * cfg.rew_hip_yaw * dt
 
+        # -- reference-gait imitation (2026-07-11): every pure-RL run converged to a planted-feet
+        # shuffle because the states between shuffle and gait (weight shifted, one foot airborne)
+        # are fall-prone -- exploration dies in that valley. The scripted probe proved a
+        # weight-shift gait IS executable (~3 open-loop cycles), so track its joint pattern,
+        # amplitude-scaled by commanded speed (zero command => reference = default pose = stand).
+        # Deviation from Katayama's pure-RL recipe, forced by MG90S-class actuator dynamics.
+        ph = 2.0 * math.pi * self._gait_phase  # right foot swings for phase in [0, 0.5)
+        sway = torch.sin(ph)
+        amp = torch.clamp(torch.abs(self._commands[:, 0]) / cfg.imitation_full_speed, max=1.0)
+        r_lift = torch.clamp(sway, min=0.0) * cfg.imitation_lift_amp
+        l_lift = torch.clamp(-sway, min=0.0) * cfg.imitation_lift_amp
+        r_fwd = cfg.imitation_swing_amp * torch.sin(ph - math.pi / 2) * torch.where(r_lift > 0, 1.0, 0.3)
+        l_fwd = cfg.imitation_swing_amp * torch.sin(ph + math.pi / 2) * torch.where(l_lift > 0, 1.0, 0.3)
+        ref = torch.zeros_like(joint_pos_rel)
+        RJ = self._ref_joints
+        ref[:, RJ["r_hip_r_thigh"]] = cfg.imitation_roll_amp * sway
+        ref[:, RJ["l_hip_l_thigh"]] = cfg.imitation_roll_amp * sway
+        ref[:, RJ["r_ankle_r_foot"]] = cfg.imitation_roll_amp * sway  # "+hip" variant B of the probe
+        ref[:, RJ["l_ankle_l_foot"]] = cfg.imitation_roll_amp * sway
+        ref[:, RJ["r_thigh_r_knee"]] = r_fwd + r_lift
+        ref[:, RJ["r_knee_r_shin"]] = -2.0 * r_lift
+        ref[:, RJ["r_shin_r_ankle"]] = r_lift - r_fwd
+        ref[:, RJ["l_thigh_l_knee"]] = l_fwd + l_lift
+        ref[:, RJ["l_knee_l_shin"]] = -2.0 * l_lift
+        ref[:, RJ["l_shin_l_ankle"]] = l_lift - l_fwd
+        ref = ref * amp.unsqueeze(-1)
+        imitation_err = torch.sum(torch.square(joint_pos_rel - ref), dim=1)
+        r_gait_imitation = (
+            torch.exp(-cfg.imitation_exp_coeff * imitation_err) * cfg.rew_gait_imitation * dt
+        )
+
         # -- termination (not dt-scaled: one-time penalty, not a rate) --
         r_termination = self.reset_terminated.float() * cfg.rew_termination
 
         rewards = {
             "alive": r_alive,
             "hip_yaw": r_hip_yaw,
+            "gait_imitation": r_gait_imitation,
             "lin_vel_tracking": r_lin_vel_tracking,
             "ang_vel_tracking": r_ang_vel_tracking,
             "base_rotation": r_base_rotation,
