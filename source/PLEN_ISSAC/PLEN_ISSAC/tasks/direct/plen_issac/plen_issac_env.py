@@ -64,6 +64,10 @@ class PlenIssacEnv(DirectRLEnv):
 
         # velocity commands (vx, vy, wz)
         self._commands = torch.zeros(self.num_envs, 3, device=self.device)
+        # per-env command-curriculum scale in [cmd_curriculum_min, 1.0]; see _reset_idx
+        self._cmd_scale = torch.full(
+            (self.num_envs,), self.cfg.cmd_curriculum_init, device=self.device
+        )
 
         # gait phase clock in [0, 1) for the Phase 3 "contact state" reward's target-contact signal
         self._gait_phase = torch.zeros(self.num_envs, device=self.device)
@@ -277,7 +281,10 @@ class PlenIssacEnv(DirectRLEnv):
 
         # -- velocity tracking --
         lin_vel_err = torch.sum(torch.square(lin_vel_b[:, :2] - self._commands[:, :2]), dim=1)
-        r_lin_vel_tracking = torch.exp(-250.0 * lin_vel_err) * cfg.rew_lin_vel_tracking * dt
+        # coeff history: paper 1000 (zero gradient ever measured) -> 250 for stage-1's +-0.05 m/s
+        # commands -> 50 for stage-2's (-0.1, 0.2) m/s commands: exp(-250*err^2) is ~e^-10 (dead)
+        # for a standing robot given a 0.2 m/s command; 50 (sigma ~0.14 m/s) reaches the whole range.
+        r_lin_vel_tracking = torch.exp(-50.0 * lin_vel_err) * cfg.rew_lin_vel_tracking * dt
         ang_vel_err = torch.square(ang_vel_b[:, 2] - self._commands[:, 2])
         r_ang_vel_tracking = torch.exp(-50.0 * ang_vel_err) * cfg.rew_ang_vel_tracking * dt
 
@@ -300,7 +307,8 @@ class PlenIssacEnv(DirectRLEnv):
         first_contact = self.contact_sensor.compute_first_contact(dt)[:, self._feet_body_ids]
         last_air_time = self.contact_sensor.data.last_air_time[:, self._feet_body_ids]
         r_feet_air_time = (
-            torch.sum((last_air_time - 0.5) * first_contact, dim=1) * cfg.rew_feet_air_time * dt
+            torch.sum((last_air_time - cfg.feet_air_time_threshold) * first_contact, dim=1)
+            * cfg.rew_feet_air_time * dt
         )
 
         feet_pos_w = self.robot.data.body_pos_w[:, self._feet_body_ids_robot, :]  # (N, 2, 3) [l,r]
@@ -438,14 +446,27 @@ class PlenIssacEnv(DirectRLEnv):
         )
         self._delay_buffer[env_ids] = self._default_leg_joint_pos[env_ids].unsqueeze(1)
 
-        # resample velocity commands
-        self._commands[env_ids, 0] = sample_uniform(
+        # per-env adaptive command curriculum (Legged-Gym style): an env that survives its full
+        # episode earns a wider command range next episode; an env that falls gets it narrowed.
+        # Balance is never sacrificed to walking pressure -- each env ramps at its own proven pace.
+        # (Both un-curriculum'd stage-2 attempts collapsed into a walk-and-fall equilibrium:
+        # ep_len ~200-300, ~97% of episodes terminating, because full-speed commands from step 0
+        # made falling the only way to chase tracking reward.)
+        fell = self.reset_terminated[env_ids]
+        survived = self.reset_time_outs[env_ids]
+        scale = self._cmd_scale[env_ids]
+        scale = torch.where(fell, scale * self.cfg.cmd_curriculum_down, scale)
+        scale = torch.where(survived, scale * self.cfg.cmd_curriculum_up, scale)
+        self._cmd_scale[env_ids] = torch.clamp(scale, self.cfg.cmd_curriculum_min, 1.0)
+
+        # resample velocity commands, scaled by the env's earned curriculum level
+        self._commands[env_ids, 0] = self._cmd_scale[env_ids] * sample_uniform(
             *self.cfg.command_lin_vel_x_range, (num_reset,), self.device
         )
-        self._commands[env_ids, 1] = sample_uniform(
+        self._commands[env_ids, 1] = self._cmd_scale[env_ids] * sample_uniform(
             *self.cfg.command_lin_vel_y_range, (num_reset,), self.device
         )
-        self._commands[env_ids, 2] = sample_uniform(
+        self._commands[env_ids, 2] = self._cmd_scale[env_ids] * sample_uniform(
             *self.cfg.command_ang_vel_z_range, (num_reset,), self.device
         )
 
@@ -474,5 +495,6 @@ class PlenIssacEnv(DirectRLEnv):
             episodic_sum_avg = torch.mean(self._episode_sums[key][env_ids])
             extras["Episode_Reward/" + key] = episodic_sum_avg / self.max_episode_length_s
             self._episode_sums[key][env_ids] = 0.0
+        extras["Curriculum/mean_cmd_scale"] = torch.mean(self._cmd_scale)
         self.extras["log"] = dict()
         self.extras["log"].update(extras)

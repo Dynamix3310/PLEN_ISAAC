@@ -56,6 +56,8 @@ class EventCfg:
             # Stage-1: scaled down from the paper's 1.5 kg-tuned (0.0, 0.2). On the corrected 0.36 kg
             # robot, +0.2 kg on the torso is +55% of total mass placed at the top -- randomly making
             # some episodes unbalanceable. +0.05 kg (~14%) is the comparable relative perturbation.
+            # Stage-2 attempts 1-3 ramped this to 0.1; rolled back to the stage-1-proven 0.05
+            # (balance must consolidate first; ramp DR only after walking works).
             "mass_distribution_params": (0.0, 0.05),
             "operation": "add",
         },
@@ -69,7 +71,7 @@ class EventCfg:
             # Stage-1: scaled down from the paper's (+-0.05) like mass/push were in 18729d9 (this
             # term was missed then): +-5 cm of torso-COM shift on a 0.16 m robot makes many
             # episodes unbalanceable from spawn. Ramp back up for stage-2 robustness.
-            "com_range": {"x": (-0.01, 0.01), "y": (-0.01, 0.01), "z": (-0.01, 0.01)},
+            "com_range": {"x": (-0.01, 0.01), "y": (-0.01, 0.01), "z": (-0.01, 0.01)},  # rolled back to stage-1-proven 0.01 (see mass note)
         },
     )
 
@@ -197,7 +199,17 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # velocity command ranges [m/s, m/s, rad/s] -- PLEN2 is a ~1kg mini-biped targeting ~5cm/s per
     # the research proposal's expected results, so ranges are deliberately small vs. Legged-Gym-
     # scale quadrupeds; tune once Phase 6 teacher training reveals what's actually achievable.
-    command_lin_vel_x_range = (-0.05, 0.05)
+    # Stage-2: widened from (-0.05, 0.05) -- the stand-still-ish stage-1 range -- to an actual
+    # walking task, forward-biased (research proposal targets ~5 cm/s; upper bound leaves headroom).
+    command_lin_vel_x_range = (-0.1, 0.2)
+    # per-env adaptive command curriculum (see _reset_idx): sampled commands are multiplied by a
+    # per-env scale that starts at `init`, grows by `up` each episode the env survives to timeout,
+    # shrinks by `down` each episode it falls, clamped to [min, 1.0]. Mean scale is logged as
+    # Curriculum/mean_cmd_scale -- stage-2 is "done" when it approaches 1.0 with high ep_len.
+    cmd_curriculum_init = 0.1
+    cmd_curriculum_up = 1.25
+    cmd_curriculum_down = 0.9
+    cmd_curriculum_min = 0.05
     command_lin_vel_y_range = (-0.02, 0.02)
     command_ang_vel_z_range = (-0.5, 0.5)
 
@@ -216,17 +228,23 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # pre-scaling reward weights by dt, which the paper explicitly says it builds on). Termination
     # is NOT dt-scaled (a one-time penalty, not a rate).
     ##
-    rew_lin_vel_tracking = 1.5  # exp(-250*(v_xy-v_xy_cmd)^2). The paper's coefficient 1000 needs
-    # tracking error < ~0.03 m/s before ANY gradient appears -- measured contribution was ~0 through
-    # every run to date (flagged since Phase 3). 250 (sigma ~0.06 m/s) matches the tiny ±0.05 m/s
-    # stage-1 command range; retighten toward 1000 if stage-2 tracking gets precise.
+    rew_lin_vel_tracking = 1.5  # exp(-50*(v_xy-v_xy_cmd)^2). Coefficient history in
+    # plen_issac_env.py at the term's computation: 1000 (paper; zero gradient ever measured) ->
+    # 250 (stage-1, ±0.05 m/s commands) -> 50 (stage-2, commands up to 0.2 m/s). Retighten only
+    # once tracking is precise.
     rew_ang_vel_tracking = 1.0  # exp(-50*(wz-wz_cmd)^2)
     rew_base_rotation = -5.0  # g_x,y^2 (projected gravity xy)
     rew_base_height = -0.2  # (min(hz-h_target,0))^2
     rew_lin_vel_penalty = -0.1  # v_z^2
     rew_ang_vel_penalty = -0.2  # w_x,y^2
     rew_contact_state = 0.3  # 1((Fz>0.1) == target contact flag)
-    rew_feet_air_time = 1.0  # (last_air_time - 0.5) * first_contact, Legged Gym / ANYmal convention
+    rew_feet_air_time = 1.0  # (last_air_time - threshold) * first_contact, Legged Gym convention
+    # Threshold history: the ANYmal-derived 0.5 s was hardcoded while the gait clock's cycle is
+    # 0.5 s => a PERFECT clock-following step (0.25 s swing) scored (0.25-0.5) = NEGATIVE on every
+    # touchdown -- stepping was mathematically punished, and every policy across stage-2 attempts
+    # 1-3 kept both feet on the ground (confirmed visually in the GUI). 0.2 s sits just under the
+    # clock's swing duration so a proper step earns a positive bonus.
+    feet_air_time_threshold = 0.2
     rew_feet_clearance = 0.2  # 1(zmin < z_swing < zmax) during swing phase
     rew_stance_feet_slip = -0.1  # foot v_xy^2 + w_z^2 while in (target) stance
     # Corrected direction vs. the paper's literal `exp(min(d-0.05,0))` transcription -- as literally
@@ -241,20 +259,22 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     rew_foot_knee_distance = -2.0
     rew_joint_positions = -0.1  # |qJ - qJ_default|  (L1, not squared)
     rew_joint_velocities = -5.0e-4  # qdot^2
-    rew_joint_accelerations = -1.0e-7  # qddot^2
+    rew_joint_accelerations = -1.0e-8  # qddot^2. Paper: -1e-7, tuned for a 1.73 kg robot; on this
+    # low-inertia 0.36 kg build it was the DOMINANT penalty (-0.034/step vs alive's +0.02/step in
+    # the first stage-2 attempt) and stepping inherently needs leg accelerations -- it punished
+    # gait attempts harder than standing. Cut 10x for stage-2 (2026-07-11).
     rew_joint_torques = -5.0e-5  # tau^2
     rew_action_rate = -0.01  # (a_t - a_{t-1})^2
     rew_action_smoothness = -0.01  # (a_t - 2a_{t-1} + a_{t-2})^2 -- paper's table has a typo-looking
     # "- 2a_{t-1} - a_{t-2}" (should be the standard 2nd-order-difference "+"); implemented as the
     # standard finite-difference form, per Katayama's own eq. reference to the well-known pattern.
-    rew_termination = -50.0  # 1_termination -- NOT dt-scaled. Softened from the paper's -200 for
-    # stage-1: at -200 the one-time cliff was ~40x the discounted alive return (gamma=0.99 =>
-    # ~100-step horizon x 0.05/step), so the dense shaping terms couldn't steer the value landscape
-    # (both 300-iter validations plateaued at ~50 steps). Restore toward -200 once balance is learned.
+    rew_termination = -50.0  # 1_termination -- NOT dt-scaled. History: -200 (paper) -> -50
+    # (stage-1, proven) -> -100 (stage-2 attempts 1-3, balance never re-consolidated) -> back to
+    # -50. Raise only after walking works.
     # Stage-1 (learn-to-balance) additions, NOT in the paper's Table III:
-    rew_alive = 5.0  # +5/s while upright -- the only dense POSITIVE signal, so staying up is an
-    # active objective instead of merely avoiding the -200 cliff (fixes the "freeze" failure mode
-    # seen in the first 300-iter validation). Rebalance/lower once a gait is being learned (stage 2).
+    rew_alive = 5.0  # +5/s while upright. Stage-2 attempts 1-3 lowered this to 2.0 ("let tracking
+    # compete") and balance never re-consolidated; restored to the stage-1-proven value. Walking
+    # incentive comes from tracking/gait terms accruing ON TOP of alive, not from starving alive.
     rew_hip_yaw = -2.0  # sum(hip_yaw^2) -- suppresses the observed ±90° foot-splay exploit.
 
     # target standing height [m] for the "base height" reward -- matches the measured zero-pose
@@ -265,9 +285,13 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     feet_clearance_min = 0.005
     feet_clearance_max = 0.03
     # minimum safe separation [m] for the feet/knee/foot-knee proximity penalties.
-    min_feet_distance = 0.05
-    min_knee_distance = 0.05
-    min_foot_knee_distance = 0.05
+    # Stage-2 retune from measured default-stance geometry (2026-07-11, 1-env settle probe):
+    # natural foot-origin distance is 0.032 m and knee distance 0.066 m -- the old 0.05 margins
+    # penalized the DEFAULT stance at ~full strength (feet) / ~20% (knees), an unavoidable bias
+    # (v4/v5 logged feet_distance ~-1.8/s, the largest negative term, while standing correctly).
+    min_feet_distance = 0.02
+    min_knee_distance = 0.04
+    min_foot_knee_distance = 0.04
     # decay length [m] for those penalties: penalty = exp(min(margin - d, 0) / decay_len). Without
     # this (implicitly 1.0 m) the exp barely decays at PLEN scale -- feet are ~8 cm apart in the
     # default stance, so all three terms sat at ~97% of full penalty in EVERY reachable pose

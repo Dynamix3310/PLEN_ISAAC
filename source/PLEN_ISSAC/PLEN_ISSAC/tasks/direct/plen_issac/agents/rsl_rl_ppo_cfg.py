@@ -87,7 +87,12 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
             # can stand. The paper's RND is for escaping the *stand-still* optimum, which only exists
             # once the robot can already balance. Reintroduce it (with a decay schedule) in stage 2,
             # after the 300-iter validation confirms survival time is climbing under the corrected mass.
-            weight=0.0,
+            # Stage-2 history (2026-07-11): 0.0 for stage-1 -> 2.0 (paper) for the first stage-2
+            # attempts -> 0.3 after measuring that at 2.0 the intrinsic reward (~0.06/step) was
+            # ~3x the alive signal and balance never re-consolidated ("standing still" is the
+            # least novel state there is -- RND actively fought it). With the per-env command
+            # curriculum providing the walking pressure, RND only needs to break gait-level ties.
+            weight=0.3,
             state_normalization=True,
             reward_normalization=True,
             learning_rate=1.0e-3,
