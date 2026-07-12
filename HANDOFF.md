@@ -1,156 +1,167 @@
 # Session handoff — read this first
 
-Written so a fresh Claude Code session can pick up **Phase 6 (teacher training)** exactly where this
-one left off. For deep history: `PLAN.md` (11-phase roadmap), `NOTES_INSTALL.md` (timestamped install
-+ debugging log, incl. the completed native-Linux migration), `GUI_GUIDE.md` (Isaac Sim GUI steps).
-The auto-memory index at `.../memory/MEMORY.md` (`native-linux-isaac-env`, `phase-status-plen`) has
-the same state in condensed form.
-
-> The old WSL2→native-Linux migration handoff that used to live here is **done** — that content moved
-> to `NOTES_INSTALL.md` → "Native Linux migration (2026-07-10)". We are now fully on native Ubuntu
-> 26.04 with **GPU PhysX working** (`--device cuda`), 4096 humanoid envs fitting in ~5.8 GB of the
-> 8 GB RTX 4060 Laptop.
+Written 2026-07-12 (evening) so a fresh Claude Code session can pick up **Phase 6 stage 2 ("make the
+robot actually walk")** exactly where this one left off. Deep history: `NOTES_INSTALL.md` (timestamped
+findings log — stage-1 + stage-2 + imitation-track sections), `PLAN.md` (11-phase roadmap),
+`GUI_GUIDE.md`. Auto-memory index: `~/.claude/projects/-home-dynamix-ws-PLEN-ISAAC/memory/MEMORY.md`.
 
 ---
 
 ## TL;DR — where we are
 
-Training a 0.36 kg gear-driven PLEN2 humanoid (12-DOF legs, 6 held arms, 3 IMUs) to **balance, then
-walk**, via privileged Teacher-Student RL (Katayama et al. 2504.00614). We are in **Phase 6, stage 1
-= "just learn to balance."** Two full teacher runs have NOT yet produced balance; this session found
-and fixed the real root cause (broken mass model) and is now iterating on the reward/curriculum.
+- **Stage 1 (balance) is SOLVED and archived.** Root cause was servo damping Kd=0.6 saturating the
+  0.18 Nm torque cap → Kd=0.05. Definitive model: `/home/dynamix/ws/PLEN_ISAAC/logs/stages/stage1_balance_v5_full_push/model_299.pt`
+  (18 s standing under full push DR, commit `ea39e81`).
+- **Stage 2 (walking) is UNSOLVED.** Every run so far converges to standing / shuffle-skating /
+  foot-vibration instead of lifting feet. Nine distinct root causes were found and fixed (list below);
+  the last and biggest was **phase blindness** — the actor had no gait-phase signal, so all
+  phase-locked rewards were unlearnable. Fixed in commit `6844a54` (gait-clock sin/cos in obs,
+  60→62; critic 114).
+- **A 5000-iteration LONG RUN IS IN FLIGHT RIGHT NOW** (the "all fixes + enough training time"
+  hypothesis — all previous verdicts were at ≤1500 iters, comparable clock-gait literature needs
+  several times more). See "Running job" below — check it FIRST.
 
-**Validation-2 (300 iters) FINISHED and also plateaued** — episode_length 24→~50 (flat, noisy),
-same as validation-1. The alive reward + hip-yaw penalty + DR scale-down did not crack balance.
-**Leading next hypothesis (strong): exploration is too violent** — see the decision tree.
+## Running job — check this FIRST in a new session
 
-## Environment activation (ALWAYS run this first)
+Launched by the **user themself** ~15:00 on 2026-07-12:
+
+- **PID 516909**: `train.py --task PLEN-Flat-Direct-v0 --headless --device cuda --num_envs 4096
+  --max_iterations 5000 --seed 0 --resume --load_run 2026-07-12_11-41-26`
+- Resumed from **walk v6 final** (`logs/rsl_rl/plen_teacher/2026-07-12_11-41-26/model_1499.pt`, in
+  the **worktree**, see paths below). Iterations run 1500→**6499**.
+- **New checkpoints land in a NEW dir**: `logs/rsl_rl/plen_teacher/2026-07-12_15-00-19/`
+  (RSL-RL always makes a fresh run dir on resume).
+- Log: `~/isaac_logs/train_stage2_antiskate.log` — **the filename is misleading** (recycled from an
+  old launch script); it IS the v6 long run. ~4.5 s/iter, ETA ≈ 21:00–22:00 on 2026-07-12.
+- **IMPORTANT QUIRK**: this run trains with an *uncommitted* diff — `cmd_curriculum_init = 1.0`
+  (normally 0.1; it was a temporary sed for GUI viewing that wasn't reverted before the user
+  launched). Consequence: on resume every env restarted at full command amplitude; the adaptive
+  curriculum corrected down to ~0.65 and is climbing again. Not harmful — arguably more pressure to
+  step. **Leave the diff in place while the run lives** (and it's convenient for GUI viewing);
+  decide commit-vs-revert after the verdict.
+
+```bash
+pgrep -af "train.py --task PLEN" | grep -v "bash -c"     # alive?
+tail -40 ~/isaac_logs/train_stage2_antiskate.log          # latest iteration block
+```
+
+**What to do when it finishes** (or if you find it dead):
+1. Verify no crash (`grep -E "Traceback|out of memory|Killed"` in the log).
+2. **Show the final model in the Isaac Sim GUI** (user's standing rule — see Habits). Latest
+   checkpoint in `2026-07-12_15-00-19/`.
+3. Judge success on: `Episode_Reward/feet_air_time` **crossing above 0** (the key signal — it has
+   been stuck slightly negative), `contact_state` (~2.5 = shuffle ceiling; real stepping breaks the
+   pattern), `Curriculum/mean_cmd_scale` near 1.0 with high ep_len, and above all **the user's GUI
+   verdict** — they check visually and describe plainly ("it didn't lift feet", "still vibrating").
+4. If it WALKS: archive to `/home/dynamix/ws/PLEN_ISAAC/logs/stages/stage2_walking_v1/` (copy final
+   .pt + env.py + env_cfg.py + agent cfg, update that dir's `README.md` — follow the existing
+   pattern), commit as a milestone, merge to master (see git section).
+5. If it still shuffles/vibrates at 6499 iters: the "just needs more time" hypothesis is dead too.
+   Next candidates (discuss with user): raise `rew_gait_imitation` and/or drop shuffle-friendly
+   rewards (`contact_state`, `alive` dominance), pure-imitation pretrain then RL fine-tune
+   (DeepMimic-style), or periodic forced-swing curriculum.
+
+## Environment activation (ALWAYS first)
 
 ```bash
 source ~/miniforge3/etc/profile.d/conda.sh && conda activate env_isaaclab
 export TMPDIR=~/pip_tmp OMNI_KIT_ACCEPT_EULA=Y LD_LIBRARY_PATH=~/isaac_compat_libs:$LD_LIBRARY_PATH
-cd /home/dynamix/ws/PLEN_ISAAC
+export PYTHONPATH=/home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/stage1-reward-rebalance/source/PLEN_ISSAC
+cd /home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/stage1-reward-rebalance
 ```
-- `TMPDIR=~/pip_tmp` is mandatory — `/tmp` is a small tmpfs with a quota that breaks Isaac (EDQUOT).
-- `~/isaac_compat_libs` on `LD_LIBRARY_PATH` supplies old-ABI libs (libxml2.so.2, libicuuc.so.75,
-  libGLU.so.1) that Ubuntu 26.04 renamed.
-- The USD (`source/PLEN_ISSAC/usd/`) is gitignored but **already regenerated and present** on this
-  machine. Only re-run `scripts/tools/convert_urdf.py` if you change the URDF geometry/mass. (We
-  changed only a URDF *comment* this session — no re-conversion needed.)
-- NVIDIA driver must stay on **580** (production). Driver 595 beta breaks the RTX renderer.
+- `TMPDIR=~/pip_tmp` mandatory (`/tmp` tmpfs quota breaks Isaac, EDQUOT).
+- `~/isaac_compat_libs` supplies old-ABI libs Ubuntu 26.04 renamed.
+- NVIDIA driver stays on **580** (595 beta breaks the RTX renderer).
+- GUI runs need `DISPLAY=:0`.
 
-## What this session did (all committed; user pushes manually — do NOT push)
+## Where everything lives
 
-Commits, newest first (branch `master`):
-- `18729d9` **Stage-1 reward/DR fixes** (see below)
-- `34b1a29` Spawn height 0.20→0.16 (feet start on ground); restored `entropy_coef=0.005`
-- `d406b5e` **Mass-model fix** — the big one
-- `2cffb16` (prior session) native-Linux migration + Phase 6 config
+| What | Where |
+|---|---|
+| **Active code (work here)** | worktree `/home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/stage1-reward-rebalance`, branch `worktree-stage1-reward-rebalance` |
+| Main checkout | `/home/dynamix/ws/PLEN_ISAAC`, `master` fast-forwarded to `6844a54` (= worktree HEAD) |
+| Env (rewards, obs, imitation, RSI, curriculum) | `source/PLEN_ISSAC/PLEN_ISSAC/tasks/direct/plen_issac/plen_issac_env.py` |
+| Env cfg (all weights/ranges/DR) | `.../plen_issac_env_cfg.py` (**has the uncommitted cmd_curriculum_init=1.0 diff**) |
+| Robot cfg (Kp=20, Kd=0.05, effort 0.18, `enabled_self_collisions=False` — critical) | `.../assets/plen.py` |
+| PPO cfg (noise 0.5, entropy 0.005, RND 0.3) | `.../agents/rsl_rl_ppo_cfg.py` |
+| Official walk keyframes | `source/PLEN_ISSAC/motions/46_Walk_Forward.json` |
+| **Durable stage archives (.pt + code snapshots)** | `/home/dynamix/ws/PLEN_ISAAC/logs/stages/` → `stage1_balance_v5_full_push` (definitive stage 1, `model_299.pt`), `stage1_balance_v4`, `stage2_curriculum_tracking_attempt4`, `README.md` explains each |
+| Training run dirs (this worktree) | `logs/rsl_rl/plen_teacher/` — v6 = `2026-07-12_11-41-26`, **long run = `2026-07-12_15-00-19`** |
+| Run logs | `~/isaac_logs/*.log` |
+| Probe scripts (hanging rig, FK calibration, servo fidelity, reference-puppet GUI…) | `/home/dynamix/.claude/jobs/210185f6/tmp/` — **ephemeral**, copy out anything worth keeping |
 
-### The root cause we found
-Run-1 (1500 iters) failed because the **URDF→USD converter injected a phantom 1 kg** into the
-massless `base_footprint` (2/3 of the robot, at torso height), plus several leg links were 40 g
-placeholders → a top-heavy **1.5 kg** robot the 0.18 Nm MG90S servos could never balance. Fixed with
-real CAD masses → **0.36 kg total**. The earlier "over-exploration" theory (someone had zeroed
-`entropy_coef` and RND weight) was a **red herring** — reverted.
+Which python files made stage 1 succeed (user asked): `plen_issac_env.py`, `plen_issac_env_cfg.py`,
+`assets/plen.py`, `agents/rsl_rl_ppo_cfg.py` — snapshots frozen in the stage archive dirs.
 
-### KEY STRUCTURAL FACT (don't forget this)
-The leg has **NO roll / frontal-plane joints** — only pitch `(0,1,0)` and yaw `(0,0,1)` axes. So the
-robot is **passively unstable in EVERY pose** (a crouch probe showed all bent-knee poses topple
-*faster* than the zero pose), and lateral balance has no ankle/hip-roll authority. **Do not chase a
-"statically stable" default pose — it doesn't exist.** Balance must be learned actively. Keep the
-zero pose (user visually confirmed it; it's the most passively stable).
+## Current model/reward design (commit 6844a54)
 
-### Validation-1 (300 iters, corrected mass) — still failed
-Survival only 0.29→0.45 s; policy **freezes**. GUI inspection by the user showed: freezes (no
-positive reason to stay up), **splays hip-yaw to ±90°** (degenerate "widen base" exploit), buckles at
-straight knees, falls backward.
+- **Obs**: actor 62 = proprio + commands + **gait clock sin/cos** of `_gait_phase` (cycle 1.58 s);
+  critic 114 = proprio + privileged. Phase obs is THE fix for phase-blindness — don't remove it.
+- **Imitation track**: FK-calibrated reference table from official PLEN2 keyframes (0.1° units,
+  relative to home; pitches mirrored right, **rolls NOT mirrored**; clamped to joint limits −0.02
+  margin). Reward `exp(-2·Σerr²)·4.0·dt`, amplitude ramps with |cmd_x| (full at 0.04 m/s).
+  **RSI**: 50% of resets start at a random reference phase/pose.
+- **Anti-exploit terms**: swing-contact stick −2.0 (foot on ground during reference swing),
+  air-time threshold 0.2 s (matches the 0.25 s clock swing), continuous clearance ramp
+  0.022→0.04 m, stance-slip −0.3, contact_state +2.5, alive +4.0, termination −30.
+- **Per-env command curriculum**: ×1.25 survive / ×0.9 fall, min 0.05 (init see quirk above).
+- **Actuator proxy** (MG90S): per-1 kHz-substep EMA α=0.6, delay buffer, backlash 0.0262 rad,
+  slew limit. Servo fidelity verified against hanging-rig reference puppet (~1.7° mean err).
 
-### Stage-1 fixes in `18729d9` (this is what validation-2 tests)
-- **Dense alive reward `rew_alive=5.0`** (+5/s while upright) — the ONLY positive per-step signal, so
-  staying up is an active objective instead of merely avoiding the −200 fall cliff. Kills the freeze.
-- **Hip-yaw penalty `rew_hip_yaw=-2.0`** (`sum(hip_yaw²)`) — kills the ±90° splay.
-- **DR scaled down** for the light robot: `add_base_mass` 0.2→**0.05** kg (was +55% of total mass on
-  the torso!), push force 0.3→**0.15** N, torque 0.01→**0.005**.
-- Kept: zero pose, `entropy_coef=0.005`, **RND weight=0.0** (off for stage 1).
-- (also fixed an illegal `--` inside a URDF XML comment.)
-Code: new terms computed in `plen_issac_env.py` `_get_rewards()`; hip-yaw joint indices resolved in
-`__init__` as `self._hip_yaw_local`; weights + DR in `plen_issac_env_cfg.py`. Verified by a 5-iter
-smoke test (logs `Episode_Reward/alive` + `hip_yaw`, no errors).
+## Ruled out — do NOT re-chase these
 
-## Check the running job (do this FIRST in the new session)
+1. Mass model (phantom 1 kg) — fixed in a prior session, robot is 0.36 kg.
+2. Damping saturation (Kd=0.6·qdot ate the whole 0.18 Nm budget) → Kd=0.05.
+3. Dead reward gradients: `lin_vel exp(-1000·err²)` → coeff 50; imitation coeff 20 → 2.
+4. Air-time threshold 0.5 s contradicting the 0.25 s executable swing → 0.2 s.
+5. Clearance baseline below foot-origin rest height (always saturated) → 0.022/0.04.
+6. Phantom 30–80 N thigh/torso convex-hull self-collisions → `enabled_self_collisions=False`.
+7. Keyframe misinterpretation — units ARE 0.1° relative to home (user doubted "605"; confirmed via
+   firmware docs). Sign calibration done via FK scoring; knee frames exceed URDF limit → clamped.
+8. Phase blindness (actor couldn't see gait phase) → gait clock obs.
+9. Zero-g calibration rigs — PhysX sleeps free-floating articulations; use `fix_root_link=True`
+   hanging rig instead.
 
-```bash
-pgrep -af "train.py --task PLEN"          # still running?
-LOG=~/isaac_logs/train_validation300_v2.log
-grep -i "Training time" "$LOG"            # present => finished
-# trajectory:
-paste <(grep -oE "iteration [0-9]+" "$LOG" | awk '{print $2}') \
-      <(grep "Mean episode length:" "$LOG" | awk '{print $NF}') \
-      <(grep "Mean reward:" "$LOG" | awk '{print $NF}') | awk 'NR%20==0'
-```
-- Run dir / checkpoints: `logs/rsl_rl/plen_teacher/2026-07-10_22-50-23/` (`model_*.pt`).
-- TensorBoard is running at **http://127.0.0.1:6006/** (`--logdir logs/rsl_rl/plen_teacher`, host
-  127.0.0.1 only). Restart with the same flags if the machine rebooted.
-- **Success criterion:** `Mean episode length` climbs into the **hundreds** (max is 2000 steps = 20 s
-  @ 100 Hz). Validation-2 ended ~50, **flat** → FAILED (same as validation-1).
+Known exploit taxonomy the policy will try: freeze, hip-yaw splay, shuffle-skating (feet never
+leave ground), crouch-mimic, **vibration-farming** (rapid foot oscillation to harvest air-time /
+clearance without stepping — the current failure mode).
 
-## Decision tree for the NEXT step (needs user sign-off before any >~15-min GPU run)
+## User habits & etiquette (IMPORTANT — standing rules)
 
-**Both 300-iter validations plateaued at ~50 steps (~0.5 s).** The decisive clue: the trained policy
-(~0.5 s) survives **no longer than the no-policy passive `stand_check` (0.65–0.88 s)** — it does no
-better than doing nothing, so exploration itself is likely destabilizing.
+- **After EVERY training run finishes: show the final model in the Isaac Sim GUI** (non-headless
+  `play.py`, `DISPLAY=:0`, `--num_envs 16`). The user judges progress by eye and reports plainly.
+- **Close the GUI viewer BEFORE launching training** — 4096-env training (~5.8 GB) + GUI (~2.8 GB)
+  OOMs the 8 GB RTX 4060. Kill with `pkill -9 -f "play.py --task PLEN"` as its OWN command (see
+  gotchas), verify with pgrep. The window's X button does not reliably kill the process.
+- **Keep TensorBoard alive at http://localhost:6006** — verify (curl 200) after every session
+  restart / training launch, relaunch if dead:
+  `tensorboard --logdir_spec main:/home/dynamix/ws/PLEN_ISAAC/logs/rsl_rl/plen_teacher,rebalance:/home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/stage1-reward-rebalance/logs/rsl_rl/plen_teacher --port 6006 --host 127.0.0.1`
+- **Commit only at big-progress milestones** (user: "commit when make big progress"). The user
+  curates and **pushes manually — NEVER push**.
+- **Get user sign-off before any GPU run longer than ~15–20 min.** (The current long run was
+  launched by the user, which is that sign-off.)
+- Merge to master with `git -C /home/dynamix/ws/PLEN_ISAAC merge --ff-only worktree-stage1-reward-rebalance`
+  (user asked us to do merges).
+- Docs: findings go to `NOTES_INSTALL.md`, roadmap to `PLAN.md`. Update `HANDOFF.md` only when the
+  user asks for a handoff.
+- Keep durable models/success code in `PLEN_ISAAC/logs/stages/`, never inside `.claude`.
+- The user launches some commands themself and pastes them in — read what they ran, don't re-run.
 
-1. **TOP LEVER — shrink the exploration (do this next).** `_target_joint_pos = action_scale(0.5) *
-   action + default` with `init_noise_std=1.0` ⇒ every 100 Hz step randomly offsets all 12 leg
-   joints by ~**±0.5 rad (±28°)** — violent for a robot that can barely passively stand ~0.8 s. The
-   policy never experiences a "hold still and survive" trajectory to learn from. Try
-   **`action_scale` 0.5→~0.15** (`plen_issac_env_cfg.py`) and/or **`init_noise_std` 1.0→~0.5**
-   (`agents/rsl_rl_ppo_cfg.py`) so exploration is gentle around the standing pose, then re-validate
-   300 iters. Watch whether episode_length now clearly beats passive (>100–200).
-2. **Second lever — soften the −200 termination cliff** (`rew_termination`, NOT dt-scaled): it
-   dominates the value landscape; the dense alive/upright shaping can't steer against a −200 spike.
-   Try dt-scaling it down (e.g. −20…−50). Also the `lin_vel_tracking = exp(-1000·err²)` term has
-   ~zero gradient (commands are tiny ±0.05 m/s, so the task ≈ stand-still) — loosen the coefficient.
-3. **If balance IS learned (episode_length into the hundreds):** move to **stage 2** — reintroduce
-   RND (`rnd_cfg.weight`→~2.0, ideally decayed), **ramp DR back up** toward paper values (undo the
-   stage-1 scale-downs), maybe lower `rew_alive`, widen the velocity commands, launch the full
-   **1500-iter** run (re-confirm with user since the config changed).
-4. Always let the user watch a checkpoint in the GUI before big decisions (`play.py`, below).
+## Ops gotchas (each one has bitten us)
 
-## Useful commands
+- **Compound-command trap**: anything after `pkill ...;` in the same Bash call may silently never
+  run (pkill's nonzero exit aborts). Run kill / sed / launch as SEPARATE commands and verify each.
+- `pgrep -af foo` matches its own bash wrapper — always `| grep -v "bash -c"`.
+- Long runs: `nohup ... & disown`, then verify the PID is alive and grep the log for
+  "Loading model checkpoint" (on resume it must name the intended .pt).
+- RSL-RL resume writes to a NEW timestamped run dir; `play.py` auto-loads the latest run dir's
+  latest checkpoint — make sure that's actually the one you want to show.
+- `play.py` for viewing: 16 envs; for full-amplitude commands during viewing you can temporarily
+  set `cmd_curriculum_init = 1.0` (currently already set — see quirk).
 
-```bash
-# Watch a trained policy in the Isaac Sim GUI (run in the DESKTOP session, not a bg job):
-python scripts/rsl_rl/play.py --task PLEN-Flat-Direct-v0 --device cuda --num_envs 16
-# (auto-loads the latest logs/rsl_rl/plen_teacher/ checkpoint)
+## Hardware / deployment context
 
-# Train (headless):
-python scripts/rsl_rl/train.py --task PLEN-Flat-Direct-v0 --headless --device cuda \
-    --num_envs 4096 --max_iterations 300 --seed 0
-
-# No-policy standing check + per-body mass report (headless, no DR):
-python scripts/tools/stand_check.py --headless --device cuda --seconds 4
-# (drop --headless to watch it in the GUI)
-
-# TensorBoard:
-tensorboard --logdir logs/rsl_rl/plen_teacher --port 6006 --host 127.0.0.1
-```
-Throwaway diagnostics live in `~/isaac_logs/` and `$CLAUDE_JOB_DIR/tmp/crouch_probe.py`.
-Long runs: launch with `nohup ... &` + `disown` (chained `while`-wait wrappers proved unreliable as
-bg jobs — launch training directly and poll `~/isaac_logs/*.log`).
-
-## Task / file map
-
-- Gym task id: **`PLEN-Flat-Direct-v0`** (registered in `.../tasks/direct/plen_issac/__init__.py`).
-- Env: `source/PLEN_ISSAC/PLEN_ISSAC/tasks/direct/plen_issac/plen_issac_env.py`
-- Env cfg (reward weights, DR, command ranges): `.../plen_issac_env_cfg.py`
-- Robot cfg (spawn pose, actuators): `.../assets/plen.py`
-- Teacher RL cfg (PPO+RND, entropy, hidden dims): `.../agents/rsl_rl_ppo_cfg.py`
-- URDF (masses, joints): `source/PLEN_ISSAC/urdf/plen.urdf`
-
-## Constraints / etiquette carried over
-- **Commit but never push** — the user pushes manually ("I will push by myself. No need gh").
-- **Get user sign-off before any GPU run expected to exceed ~15–20 min.**
-- Deploy target is **Raspberry Pi 5** (paper says Pi 4B — treat as Pi 5). Phases 5b/10/11 block on
-  physical hardware (assembled robot, IMUs, Pi 5).
+0.36 kg PLEN2, 12 actuated leg DOF (pitch+yaw+roll set per leg per URDF), 6 arm joints locked,
+MG90S servos (0.18 Nm cap — the binding constraint behind most failures), 100 Hz policy / 1 kHz
+physics. Teacher-student per Katayama et al. 2504.00614; deploy target Raspberry Pi 5. Phases
+5b/10/11 blocked on physical hardware.
