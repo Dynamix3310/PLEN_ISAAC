@@ -356,3 +356,39 @@ farming lift rewards by VIBRATING its feet. End state of v5: tracks ~12 cm/s com
 trend improved but no confirmed sustained swings in telemetry -- GUI review pending. Remaining
 levers if still shuffling: heavier stick (-5), stick-vs-alive rebalance, or accepting shuffle
 locomotion for the teacher and revisiting gait at the student/sim2real stage.
+
+
+### Stage-2 BREAKTHROUGH: first true foot-lift (2026-07-12, walk v6 + long run)
+
+**The robot lifts its feet.** After the phase-blindness fix (gait-clock sin/cos added to the
+actor obs, 60->62, commit `6844a54` -- the actor previously could not see gait phase, so every
+phase-locked reward was unlearnable), a **6499-iteration long run** (resume from walk-v6
+`model_1499` at iter 1500, trained to 6499, ~5.7 h, 4096 envs) finally broke out of the
+shuffle/vibration regime. GUI verdict: **alternating left/right single-leg stance with clear
+ground clearance, balance held throughout.** Archived: `logs/stages/stage2_walking_v1/`
+(final `model_6498.pt`).
+
+Decisive insight confirmed: the "just needs more training time" hypothesis was right. Every
+prior verdict was taken at <=1500 iters; foot-lift emerged only well past that. Signal
+trajectory over 1500->6499: `contact_state` fell from the ~2.4 shuffle-ceiling toward ~1.0,
+`swing_contact` -0.69 -> -0.15 (feet stop being planted during their clock swing),
+`feet_air_time` -0.12 -> ~-0.03 (climbing; the shaped/thresholded term stays slightly negative
+even with real lift, so telemetry alone under-reports it -- the GUI is the real verdict).
+
+Quirk of record: this run trained with a leftover uncommitted `cmd_curriculum_init = 1.0`
+(normally 0.1). On resume every env restarted at full command amplitude; the adaptive curriculum
+self-corrected to ~0.72. Reverted to 0.1 in code after archiving (exact trained config preserved
+in the archive's `git/` diff and `params/env.yaml`).
+
+**Two residuals remain** (both GUI-observed, 2026-07-12 ~21:00):
+1. **Marches in place -- little/no forward travel.** Quantified: `mean_cmd_scale` plateaued at
+   ~0.72 and `lin_vel_tracking` stuck at ~0.30. Reward mass favors staying-alive + matching the
+   clock contact pattern in place (`alive` 4.0, `gait_imitation` 4.0, `contact_state` 2.5) over
+   actually translating (`lin_vel_tracking` only 1.5), and translating is destabilizing (ep_len
+   drops when it tries), so the policy rationally steps without going anywhere and the curriculum
+   stalls. Next run ("forward travel first"): raise `rew_lin_vel_tracking` (1.5 -> ~3-4) and/or
+   add an explicit forward-progress term, trim in-place-friendly mass; resume from `model_6498`.
+2. **Swing-foot-tip vibration** while a foot is raised (cosmetic, does not affect balance).
+   `action_smoothness`/`action_rate` penalties are near-zero (-0.01); the lightly-loaded swing
+   ankle/toe chatters, amplified by actuator backlash (0.0262 rad) + EMA + slew. Deferred; fix by
+   a targeted smoothness/ankle-velocity penalty (careful not to over-smooth away the stepping).
