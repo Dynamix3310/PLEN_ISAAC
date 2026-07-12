@@ -1,6 +1,7 @@
 # Session handoff — read this first
 
-Written 2026-07-12 (evening) so a fresh Claude Code session can pick up **Phase 6 stage 2 ("make the
+Written 2026-07-12, last updated **2026-07-12 ~17:10** (mid-long-run snapshot below) so a fresh
+Claude Code session can pick up **Phase 6 stage 2 ("make the
 robot actually walk")** exactly where this one left off. Deep history: `NOTES_INSTALL.md` (timestamped
 findings log — stage-1 + stage-2 + imitation-track sections), `PLAN.md` (11-phase roadmap),
 `GUI_GUIDE.md`. Auto-memory index: `~/.claude/projects/-home-dynamix-ws-PLEN-ISAAC/memory/MEMORY.md`.
@@ -20,6 +21,11 @@ findings log — stage-1 + stage-2 + imitation-track sections), `PLAN.md` (11-ph
 - **A 5000-iteration LONG RUN IS IN FLIGHT RIGHT NOW** (the "all fixes + enough training time"
   hypothesis — all previous verdicts were at ≤1500 iters, comparable clock-gait literature needs
   several times more). See "Running job" below — check it FIRST.
+- **Snapshot at 2026-07-12 17:05 (~iter 3250/6499, ~halfway):** run healthy, ~4.5 s/iter, ETA
+  ≈ 20:45. `feet_air_time` **still slightly negative (−0.067)** — the verdict signal has NOT
+  crossed 0 yet. `contact_state` 1.38, `gait_imitation` +0.036, `swing_contact` −0.35,
+  `mean_cmd_scale` 0.69 (recovering from the init=1.0 restart, see quirk). Latest checkpoint
+  `model_3250.pt`. Too early to call — **do not kill it**; let it reach 6499 (or clear failure).
 
 ## Running job — check this FIRST in a new session
 
@@ -79,7 +85,7 @@ cd /home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/stage1-reward-rebalance
 | What | Where |
 |---|---|
 | **Active code (work here)** | worktree `/home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/stage1-reward-rebalance`, branch `worktree-stage1-reward-rebalance` |
-| Main checkout | `/home/dynamix/ws/PLEN_ISAAC`, `master` fast-forwarded to `6844a54` (= worktree HEAD) |
+| Main checkout | `/home/dynamix/ws/PLEN_ISAAC`, `master` kept ff-merged to the worktree HEAD (verify: `git log --oneline -1` in both) |
 | Env (rewards, obs, imitation, RSI, curriculum) | `source/PLEN_ISSAC/PLEN_ISSAC/tasks/direct/plen_issac/plen_issac_env.py` |
 | Env cfg (all weights/ranges/DR) | `.../plen_issac_env_cfg.py` (**has the uncommitted cmd_curriculum_init=1.0 diff**) |
 | Robot cfg (Kp=20, Kd=0.05, effort 0.18, `enabled_self_collisions=False` — critical) | `.../assets/plen.py` |
