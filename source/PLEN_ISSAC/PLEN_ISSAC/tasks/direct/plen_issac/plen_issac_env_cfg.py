@@ -123,14 +123,15 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # proprioceptive-only ("policy" key): matches paper Table I's checked "Obs." column exactly --
     # cmd(3) + base IMU acc/gyro(3+3) + base proj. gravity(3) + joint pos/vel(12+12) + last action(12)
     # + feet IMU acc/gyro(3+3 x2 feet = 12) = 60.
-    observation_space = 60
+    observation_space = 62  # +2 (2026-07-12): gait-clock sin/cos appended -- see env-code
+    # comment; a phase-blind actor cannot follow any phase-locked reward/reference.
     # proprioceptive + privileged ("critic" key, asymmetric actor-critic): adds noiseless joint
     # pos/vel(12+12), base lin vel(3), noiseless proj. gravity(3), push force/torque(3+3),
     # feet contact forces(6)/flags(2)/target flags(2), added mass(1), COM disp(3), friction(1),
     # restitution(1) = +52 over the proprioceptive 60. No height-scan term (deliberately omitted --
     # see Phase 2 plan note: keeps the "cheap sensors only" cost thesis and this machine's VRAM
     # budget; foot-IMU vibration history via the Phase 7 TCN substitutes for terrain perception).
-    state_space = 112
+    state_space = 114  # critic = proprio (now 62) + 52 privileged
 
     # simulation
     sim: SimulationCfg = SimulationCfg(dt=1 / 1000, render_interval=decimation)

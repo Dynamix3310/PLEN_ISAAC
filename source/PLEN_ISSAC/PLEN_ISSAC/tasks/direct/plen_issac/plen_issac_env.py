@@ -287,9 +287,24 @@ class PlenIssacEnv(DirectRLEnv):
             self.imu_r_foot.data.ang_vel_b + self._imu_gyro_bias[:, 2, :] + self._uniform_noise(3, cfg.noise_imu_gyro)
         )
 
+        # gait clock as sin/cos (2026-07-12): THE missing observation. Every phase-locked reward
+        # (contact clock, air-time targets, imitation reference, swing-contact penalty) was
+        # unlearnable noise to a phase-blind actor -- across 8 runs it converged to the optimal
+        # phase-independent hedge (stand / shuffle / VIBRATE) because it literally could not know
+        # when to lift which foot. Standard practice in clock-driven gait RL (Cassie et al.).
+        # Trivially available on the real robot: the deployed controller owns this clock.
+        gait_clock = torch.stack(
+            (
+                torch.sin(2.0 * math.pi * self._gait_phase),
+                torch.cos(2.0 * math.pi * self._gait_phase),
+            ),
+            dim=-1,
+        )
+
         proprio = torch.cat(
             (
                 self._commands,
+                gait_clock,
                 torso_accel,
                 torso_gyro,
                 torso_gravity,
