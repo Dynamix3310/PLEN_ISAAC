@@ -214,17 +214,38 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # scale quadrupeds; tune once Phase 6 teacher training reveals what's actually achievable.
     # Stage-2: widened from (-0.05, 0.05) -- the stand-still-ish stage-1 range -- to an actual
     # walking task, forward-biased (research proposal targets ~5 cm/s; upper bound leaves headroom).
-    command_lin_vel_x_range = (-0.1, 0.2)
+    command_lin_vel_x_range = (0.0, 0.05)  # (-0.1,0.2)->(0.0,0.05):
+    # the reference gait only delivers ~2.7 cm/s at full amplitude (measured by the hanging probe),
+    # so commanding up to 20 cm/s made tracking the reference LOSE the velocity reward -- imitation
+    # and lin_vel_tracking fought each other. Narrowed to forward-only 0-5 cm/s so following the
+    # (forward) reference actually satisfies the command; all forward rewards now align.
     # per-env adaptive command curriculum (see _reset_idx): sampled commands are multiplied by a
     # per-env scale that starts at `init`, grows by `up` each episode the env survives to timeout,
     # shrinks by `down` each episode it falls, clamped to [min, 1.0]. Mean scale is logged as
     # Curriculum/mean_cmd_scale -- stage-2 is "done" when it approaches 1.0 with high ep_len.
-    cmd_curriculum_init = 0.1
+    cmd_curriculum_init = 0.5  # 0.1 -> 0.5 (2026-07-13): resume so
+    # start mid-range to give the new rew_forward_progress real forward commands from iter 0 instead
+    # of waiting for the curriculum to re-climb from 0.1.
     cmd_curriculum_up = 1.25
     cmd_curriculum_down = 0.9
     cmd_curriculum_min = 0.05
     command_lin_vel_y_range = (-0.02, 0.02)
     command_ang_vel_z_range = (-0.5, 0.5)
+    # STAND mode deadband (2026-07-16): an env whose |cmd| is inside BOTH deadbands on all three
+    # channels is treated as commanded-to-STAND: its gait phase clock FREEZES, its sin/cos clock
+    # observation is zeroed (a unique stand signature -- sin^2+cos^2 is 1 whenever the clock runs,
+    # 0 at stand), its target-contact flags become both-feet-stance, and it is excluded from RSI.
+    # Fixes two zero-command pathologies: (a) the clock obs kept oscillating at v_cmd=0 -- a
+    # periodic input correlated with nothing, a standing-jitter source, and one the policy never
+    # learned to ignore because training almost never samples cmd=0 exactly; (b) contact_state /
+    # feet_clearance are phase-gated but NOT command-gated, so at zero command the alternating
+    # clock still paid for lifting the "swing" foot -- standing still earned only 1/2 of
+    # contact_state, i.e. an active in-place-march incentive at stand. Both deadbands 0.0 =
+    # machinery fully disabled (strict '<' comparison), reproducing pre-2026-07-16 behavior.
+    # NOTE: changes the observation contract at near-zero commands -- checkpoints trained before
+    # this flag see a shifted input distribution there; intended for from-scratch runs (Path B).
+    stand_cmd_deadband_lin = 0.005  # [m/s] applied to |cmd_vx| and |cmd_vy|
+    stand_cmd_deadband_ang = 0.05  # [rad/s] applied to |cmd_wz|
 
     # termination
     max_tilt_deg = 45.0  # matches the paper's own validation success criterion (Katayama Table VI-ish)
@@ -244,19 +265,37 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # pre-scaling reward weights by dt, which the paper explicitly says it builds on). Termination
     # is NOT dt-scaled (a one-time penalty, not a rate).
     ##
-    rew_lin_vel_tracking = 1.5  # exp(-50*(v_xy-v_xy_cmd)^2). Coefficient history in
+    rew_lin_vel_tracking = 2.0  # exp(-50*(v_xy-v_xy_cmd)^2). Coefficient history in
     # plen_issac_env.py at the term's computation: 1000 (paper; zero gradient ever measured) ->
     # 250 (stage-1, ±0.05 m/s commands) -> 50 (stage-2, commands up to 0.2 m/s). Retighten only
     # once tracking is precise.
+    # 1.5 -> 4.0 (2026-07-12 "forward travel first") -> 2.0 (2026-07-13): the 4.0 bump did NOT
+    # produce travel (v2 still marched in place, drifting slightly BACKWARD under a forward command,
+    # GUI-confirmed). Root cause: this exp term SATURATES -- a standing/backward robot still collects
+    # most of it at low commands -- so it can't break the in-place optimum no matter how heavy. The
+    # real fix is the new LINEAR rew_forward_progress below; this exp term is dialed back to 2.0 so
+    # its standing-reward stops competing, keeping only its fine speed-matching job.
+    rew_forward_progress = 35.0  # LINEAR reward for real forward translation (see env.py): pays
+    # min(v_fwd*sign(cmd), |cmd|) per step, negative when moving against the command. Non-saturating,
+    # so faster-toward-command always pays more and the in-place/backward optimum is charged, not
+    # rewarded. Set high enough to be the dominant carrot (per-step ~0.07 at full-speed forward vs
+    # alive's 0.04) -- but ONLY collectable by actually moving. Tune down if it rushes and falls.
     rew_ang_vel_tracking = 1.0  # exp(-50*(wz-wz_cmd)^2)
-    rew_base_rotation = -5.0  # g_x,y^2 (projected gravity xy)
+    rew_base_rotation = -2.5  # g_x,y^2 (projected gravity xy). -5.0 -> -2.5 (2026-07-13): the -5.0
+    # weight kept the torso bolt-upright (realized only -0.10 = tilt successfully suppressed), which
+    # also resists the slight forward lean a biped uses to accelerate into a step. Halved to let the
+    # policy commit forward without inviting faceplants (still a real anti-fall term).
     rew_base_height = -0.2  # (min(hz-h_target,0))^2
     rew_lin_vel_penalty = -0.1  # v_z^2
     rew_ang_vel_penalty = -0.2  # w_x,y^2
-    rew_contact_state = 2.5  # 1((Fz>0.1) == target contact flag). Paper 0.3 -> 1.0 (anti-skate)
+    rew_contact_state = 1.5  # 1((Fz>0.1) == target contact flag). Paper 0.3 -> 1.0 (anti-skate)
     # -> 2.5 (fresh-run config, 2026-07-11): every resumed policy kept skating, so on the fresh
     # run the clock must shape behavior from iteration 0 -- perfect gait pays +5/s, the same as
     # the alive stream, while a planted-feet shuffle collects only half.
+    # -> 1.5 (2026-07-12 "forward travel first"): now that feet lift, this term's realized 1.02 was
+    # the main reward the policy could farm by executing the clock IN PLACE. Trim it so translating
+    # (lin_vel_tracking, raised to 4.0) out-pays a stationary clock. Kept clearly positive so the
+    # anti-skate contact discipline still holds.
     rew_feet_air_time = 2.0  # (last_air_time - threshold) * first_contact, Legged Gym convention.
     # Doubled from 1.0 (anti-skate): a clock-perfect step earns (0.25-0.2)*2 = 0.1 per touchdown.
     # Threshold history: the ANYmal-derived 0.5 s was hardcoded while the gait clock's cycle is
@@ -267,8 +306,17 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     feet_air_time_threshold = 0.2
     rew_feet_clearance = 0.5  # 1(zmin < z_swing < zmax) during swing phase. 0.2 -> 0.5 with the
     # fresh-run anti-skate push: pays only when a foot is actually lifted into the clearance band.
-    rew_stance_feet_slip = -0.3  # foot v_xy^2 + w_z^2 while in (target) stance. 3x the paper's
-    # -0.1 (anti-skate): attempt 4's shuffle only cost ~-0.39/s at -0.1 -- cheaper than stepping.
+    rew_stance_feet_slip = -1.0  # foot v_xy^2 + w_z^2 while in (target) stance. History: -0.3 (v4,
+    # too weak -- stance foot slides the stride back, marches) -> -3.0 (v5, too strong -- destabilized,
+    # most envs fell) -> -1.0 (v6, 2026-07-14): moderate anti-slip to help the (now-larger) stride grip
+    # without the v5 fall cascade. Quadratic in slip speed, so a truly planted foot still pays ~nothing.
+    # foot_placement stride reward (v5): paid per swing-foot touchdown ~ lead over the other foot.
+    # DISABLED for v6 (weight 0): at 50 it dominated and got farmed by air-stepping (reach the foot
+    # ahead without moving the body). The amplified reference (ref_sagittal_gain) now enforces forward
+    # foot placement geometrically, so this carrot is redundant and its failure mode is not worth the
+    # risk. Re-enable at a SMALL weight (~5-8) only if forward travel still stalls. max_lead kept.
+    rew_foot_placement = 0.0
+    foot_placement_max_lead = 0.06
     # Corrected direction vs. the paper's literal `exp(min(d-0.05,0))` transcription -- as literally
     # written that formula is CONSTANT (-2.0) for any distance >= the 0.05m margin and *smaller* in
     # magnitude as distance shrinks toward 0, i.e. backwards from the paper's own stated purpose
@@ -279,15 +327,21 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     rew_feet_distance = -2.0
     rew_knee_distance = -2.0
     rew_foot_knee_distance = -2.0
-    rew_joint_positions = -0.1  # |qJ - qJ_default|  (L1, not squared)
+    rew_joint_positions = -0.04  # L1, |qJ - REF| (2026-07-15; was |qJ - qJ_default|). Penalizing
+    # deviation from home directly opposed the imitation stride (also vs home), and even at -0.04 it
+    # made a static squat cheaper than tracking the reference's +-60 deg knee swing -> the policy
+    # "only learned the ankle" (GUI). Now referenced to the gait target (see env.py _get_rewards), so
+    # following the swing is free and only motion BEYOND the reference is charged (anti-contortion).
     rew_joint_velocities = -5.0e-4  # qdot^2
     rew_joint_accelerations = -1.0e-8  # qddot^2. Paper: -1e-7, tuned for a 1.73 kg robot; on this
     # low-inertia 0.36 kg build it was the DOMINANT penalty (-0.034/step vs alive's +0.02/step in
     # the first stage-2 attempt) and stepping inherently needs leg accelerations -- it punished
     # gait attempts harder than standing. Cut 10x for stage-2 (2026-07-11).
     rew_joint_torques = -5.0e-5  # tau^2
-    rew_action_rate = -0.01  # (a_t - a_{t-1})^2
-    rew_action_smoothness = -0.01  # (a_t - 2a_{t-1} + a_{t-2})^2 -- paper's table has a typo-looking
+    rew_action_rate = -0.004  # (a_t - a_{t-1})^2. -0.01 -> -0.004 (2026-07-15): the old value taxed
+    # the rapid action changes a swinging knee needs, helping the policy settle on a static squat.
+    rew_action_smoothness = -0.004  # -0.01 -> -0.004 (2026-07-15, same reason as action_rate).
+    # (a_t - 2a_{t-1} + a_{t-2})^2 -- paper's table has a typo-looking
     # "- 2a_{t-1} - a_{t-2}" (should be the standard 2nd-order-difference "+"); implemented as the
     # standard finite-difference form, per Katayama's own eq. reference to the well-known pattern.
     rew_termination = -30.0  # 1_termination -- NOT dt-scaled. History: -200 (paper) -> -50
@@ -306,11 +360,20 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # `imitation_full_speed` (zero command => reference = default standing pose).
     rew_swing_contact = -2.0  # per foot planted during its clock-swing phase, x amp gate (see
     # env code 2026-07-12): the anti-shuffle STICK -- carrots alone got farmed by foot vibration.
-    rew_gait_imitation = 4.0  # 2.0 -> 4.0 with RSI (2026-07-12): full reference-tracking now pays
-    # as much as staying alive, so committing to the gait beats crouch-mimicking it.
+    rew_gait_imitation = 8.0  # 4.0 -> 8.0 (2026-07-13 DeepMimic v4): the reference gait is confirmed
+    # FORWARD (~2.7 cm/s, hanging probe), but the policy wouldn't execute it -- it marched in place
+    # (realized imitation ~0.02). Doubled so tracking the forward reference clearly dominates, paired
+    # with the ref-deviation early-termination below (the real forcing lever).
+    # DeepMimic reference-deviation early termination: end the episode when the leg pose diverges
+    # from the (speed-scaled) reference by more than this squared-error sum. Makes the in-place march
+    # (err ~1.5-2) FATAL so the policy cannot sit in that basin -- it must stay on the forward
+    # reference to survive. Good tracking (err <~0.3) is safe; 1.0 is between the two.
+    imitation_term_err_threshold = 3.0
     # Reference State Initialization: fraction of episodes that spawn mid-gait in the
     # (speed-scaled) reference pose at a random phase -- see _reset_idx.
-    rsi_probability = 0.5
+    rsi_probability = 0.7  # 0.5 -> 0.7 (DeepMimic v4): more episodes start ON the forward reference
+    # (now with matching joint+base velocity) so there is a strong survive-by-tracking signal to
+    # offset the deviation-termination cull.
     imitation_exp_coeff = 2.0  # was 20: exp(-20*err^2) is ~0 once the (speed-scaled) reference
     # diverges >~0.3 rad from the pose -- the gradient DIED exactly when the reference started
     # asking for walking (measured: imitate 0.23 -> 0.05 as cmd_scale grew). Same failure shape
@@ -320,8 +383,44 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # Was 0.1: at walk-v2's curriculum pace the reference never asked for more than ~30% gait
     # amplitude (~6 mm lifts) within a 1500-iter run -- full-amplitude walking demand sat beyond
     # the ramp horizon. 0.04 puts full gait at the proposal's ~4-5 cm/s target speed.
+    ref_sagittal_gain = 1.4  # (2026-07-14, "1a") amplify the reference's fore-aft (hip/knee/ankle
+    # pitch) stride around its cycle-mean. FK confirmed the raw reference is a correct-but-tiny
+    # (~2.8 cm) forward walk that dynamically slips to a march; amplifying enlarges the stride so
+    # more forward foot placement survives slip. Verified-forward sign is preserved (scaling around
+    # the mean can't flip direction). Re-run fk_foot_traj.py if changing. 1.0 = original reference.
+    # 2026-07-15: swept 1.6 -> 1.5 -> 1.4 in the fk --loop GUI -- at 1.6 the legs lightly overlapped
+    # (bigger sagittal excursion brings the swing leg near the stance leg); backed the stride off.
+    ref_ankle_pushoff = 0.15  # (v7, 2026-07-15) late-stance ankle plantarflexion [rad], added as a
+    # smooth raised-cosine bump on each ankle-pitch joint near ITS toe-off (left ~phase 0.47, right
+    # ~phase 0.97). v6 proved swing amplification can't propel (it happens in the AIR); a push-off
+    # fires while the foot is PLANTED, raking it further back/down -> real forward ground reaction if
+    # imitated. Sign chosen by FK so the stance foot rakes MORE backward (-x) & toe drops (-z) at
+    # toe-off. 0.0 = no push-off. FK-VERIFY sign after any change (sign errors have bitten us).
+    ref_ankle_pushoff_width = 0.13  # half-width [gait phase] of the push-off bump window.
+    ref_hip_yaw_amp = 0.15  # (v8, 2026-07-15) hip-yaw PELVIC-ROTATION amplitude [rad]. The raw
+    # Walk_Forward reference has EXACTLY ZERO hip yaw (measured), so the pelvis never rotates -- user
+    # saw the hips not moving. This adds an anti-phase sinusoid to the two thigh-yaw joints so each
+    # hip yaws to carry its leg forward (pelvic rotation lengthens stride). Sign FK-checked. The
+    # rew_hip_yaw penalty is re-referenced to this target (see env.py), so it still punishes splay
+    # BEYOND the reference but no longer cancels the rotation. 0.0 = no yaw (old behaviour).
 
-    # target standing height [m] for the "base height" reward -- matches the measured zero-pose
+    # Path B residual action space (2026-07-16, HANDOFF §4). residual_mode=True changes the target
+    # from `default + action_scale*action` to `default + amp_eff*ref(phase) + action_scale*action`:
+    # zero action = track the (speed-scaled) reference exactly, so the policy only learns
+    # corrections/stabilization instead of having to discover the whole ±0.9 rad knee swing through
+    # Gaussian exploration. Motivation: the 2026-07-16 probe proved the PLANT tracks the full
+    # reference easily (knee amp_ratio 0.95 at kd=0.05, zero torque saturation), so the v7/v9
+    # static knee is a learning/landscape problem -- this removes it by construction. CHECKPOINT
+    # SEMANTICS CHANGE: a policy trained in one mode is garbage in the other (its outputs mean
+    # different targets) -- never --resume across a flip of this flag, and set False before
+    # play.py-viewing any pre-residual checkpoint.
+    residual_mode = True
+    ref_amp_ramp_s = 1.0  # [s] amplitude ramp 0->amp after a NON-RSI reset: a fresh standing reset
+    # would otherwise instantly command up to the full reference excursion at whatever phase the
+    # clock holds -- a target step the 10-step termination grace won't survive. RSI resets skip the
+    # ramp (they already start ON the reference at matching joint velocity). Stand-mode interplay
+    # needs nothing extra: inside the stand deadband amp=0 and the phase clock is frozen, so the
+    # feedforward vanishes and zero action = hold default, exactly right.
     # standing height (feet on ground), same as init_state.pos z in assets/plen.py.
     base_height_target = 0.16
     # swing-foot clearance range [m] above ground for the "feet clearance" reward -- placeholder,

@@ -35,6 +35,13 @@ class PlenIssacEnv(DirectRLEnv):
             [i for i, n in enumerate(_leg_names) if n in ("rb_servo_r_hip", "lb_servo_l_hip")],
             dtype=torch.long, device=self.device,
         )
+        # Local indices of the two knee joints, for the knee_abs_err telemetry (2026-07-16): the
+        # objective "is the knee actually tracking its reference swing" TensorBoard signal used by
+        # the post-damping-fix retrain kill-gate (see HANDOFF.md Path A).
+        self._knee_local = torch.tensor(
+            [i for i, n in enumerate(_leg_names) if n in ("r_knee_r_shin", "l_knee_l_shin")],
+            dtype=torch.long, device=self.device,
+        )
         # Reference-gait imitation table (see _get_rewards): PLEN2's OFFICIAL Walk_Forward
         # keyframes (motions/46_Walk_Forward.json, loop frames 2-7 = one 1.58 s stride cycle),
         # converted to URDF joint conventions. Signs calibrated 2026-07-11 by static-FK scoring
@@ -71,6 +78,14 @@ class PlenIssacEnv(DirectRLEnv):
 
         # velocity commands (vx, vy, wz)
         self._commands = torch.zeros(self.num_envs, 3, device=self.device)
+        # Path B residual mode (2026-07-16): whether each env's current episode started via RSI
+        # (True = spawned ON the reference, no amplitude ramp needed) -- set in _reset_idx.
+        self._rsi_started = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        # effective reference amplitude actually executed this step (amp x post-reset ramp in
+        # residual mode, plain amp otherwise) -- written by _pre_physics_step, consumed by
+        # _get_rewards/_get_dones so imitation scoring and the deviation cull always compare
+        # against the reference the feedforward is actually commanding, never a bigger one.
+        self._ref_amp_eff = torch.zeros(self.num_envs, device=self.device)
         # per-env command-curriculum scale in [cmd_curriculum_min, 1.0]; see _reset_idx
         self._cmd_scale = torch.full(
             (self.num_envs,), self.cfg.cmd_curriculum_init, device=self.device
@@ -110,12 +125,14 @@ class PlenIssacEnv(DirectRLEnv):
         self._episode_sums = {
             key: torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
             for key in [
-                "alive", "hip_yaw", "gait_imitation", "swing_contact",
+                "alive", "hip_yaw", "gait_imitation", "swing_contact", "forward_progress",
+                "foot_placement",
                 "lin_vel_tracking", "ang_vel_tracking", "base_rotation", "base_height",
                 "lin_vel_penalty", "ang_vel_penalty", "contact_state", "feet_air_time",
                 "feet_clearance", "stance_feet_slip", "feet_distance", "knee_distance",
                 "foot_knee_distance", "joint_positions", "joint_velocities", "joint_accelerations",
                 "joint_torques", "action_rate", "action_smoothness", "termination",
+                "knee_abs_err",
             ]
         }
 
@@ -196,6 +213,70 @@ class PlenIssacEnv(DirectRLEnv):
             prev = kf[fi - 1] if fi > 0 else kf[-1]
             table[s] = prev + a * (kf[fi] - prev)
         table = table.to(self.device)
+
+        # -- forward-stride amplification (2026-07-14, "1a") --
+        # FK verification (fk_foot_traj.py, fixed base) confirmed the raw reference is a GEOMETRICALLY
+        # CORRECT forward walk -- stance foot rakes backward rel. body (body vaults forward), swing
+        # foot plants ~2.2 cm AHEAD -- but the stride is tiny (~2.8 cm) and dynamically the body loses
+        # it to stance-foot slip (marches in place / drifts, v1-v5). Amplifying the SAGITTAL (fore-aft)
+        # joints around their per-cycle mean enlarges the stride WITHOUT changing its (verified-forward)
+        # sign or the mean posture: bigger steps place the swing foot further ahead and sweep the stance
+        # foot further back, so more of the forward placement survives partial slip. Roll/yaw channels
+        # (weight shift, kept as-is) are untouched. Re-verify direction with fk_foot_traj.py after any
+        # gain change; the joint-limit clamp below still applies.
+        sagittal_joints = [
+            "l_thigh_l_knee", "r_thigh_r_knee",   # hip pitch (dominant fore-aft)
+            "l_knee_l_shin", "r_knee_r_shin",     # knee pitch
+            "l_shin_l_ankle", "r_shin_r_ankle",   # ankle pitch
+        ]
+        sag_cols = torch.tensor([leg_names.index(j) for j in sagittal_joints],
+                                dtype=torch.long, device=self.device)
+        g = self.cfg.ref_sagittal_gain
+        col_mean = table[:, sag_cols].mean(dim=0, keepdim=True)  # (1, n_sag) per-joint cycle mean
+        table[:, sag_cols] = col_mean + g * (table[:, sag_cols] - col_mean)
+
+        # -- late-stance ankle push-off (2026-07-15, "v7") --
+        # A phase-localized plantarflexion bump on each ankle-pitch joint near ITS toe-off. Unlike the
+        # sagittal amplification above (which enlarges the whole swing -- much of it airborne, hence
+        # non-propulsive: v6 marched in place), this fires while the foot is in STANCE contact, raking
+        # it further back/down so imitating it exerts a real backward ground push -> forward
+        # propulsion. Sign is set so the stance foot rakes more backward at toe-off (FK-verified).
+        pushoff = self.cfg.ref_ankle_pushoff
+        if pushoff != 0.0:
+            width = self.cfg.ref_ankle_pushoff_width
+            phases = torch.arange(n_samples, device=self.device).float() / n_samples  # (S,)
+
+            def _bump(center: float) -> torch.Tensor:
+                d = torch.remainder(phases - center + 0.5, 1.0) - 0.5  # signed cyclic phase distance
+                inside = (d.abs() < width).float()
+                return inside * 0.5 * (1.0 + torch.cos(math.pi * d / width))  # raised cosine, peak 1
+
+            l_ankle = leg_names.index("l_shin_l_ankle")
+            r_ankle = leg_names.index("r_shin_r_ankle")
+            # left leg stance ends ~phase 0.5, right leg stance ends ~phase 1.0 (target_contact convention).
+            # MIRRORED SIGNS: the two ankle-pitch axes are mirror-opposite (same gotcha as the reference's
+            # pitch mirror), so the same offset rakes one foot back and the other forward. FK (2026-07-15,
+            # +0.15 A/B vs 0.0) fixed left=-, right=+ so BOTH stance feet rake further back at toe-off.
+            table[:, l_ankle] = table[:, l_ankle] - pushoff * _bump(0.47)
+            table[:, r_ankle] = table[:, r_ankle] + pushoff * _bump(0.97)
+
+        # -- hip-yaw pelvic rotation (2026-07-15, "v8") --
+        # The raw reference has ZERO hip yaw (measured from the keyframes), so the pelvis never
+        # rotates. Add an anti-phase sinusoid to the two thigh-yaw joints: as one hip yaws forward the
+        # other yaws back (pelvic rotation), which carries the swing leg further ahead -> longer stride
+        # and forward drive. Anti-phase sign is FK-checked (swing foot must plant at least as far
+        # forward, not veer). The rew_hip_yaw penalty is re-referenced to this target in _get_rewards.
+        yaw_amp = self.cfg.ref_hip_yaw_amp
+        if yaw_amp != 0.0:
+            l_yaw = leg_names.index("lb_servo_l_hip")
+            r_yaw = leg_names.index("rb_servo_r_hip")
+            yaw_phase = torch.arange(n_samples, device=self.device).float() / n_samples
+            wave = torch.sin(2.0 * math.pi * yaw_phase)  # (S,), one cycle per stride
+            # IN-PHASE (2026-07-15, user call): both hips yaw the SAME direction each half-cycle (a
+            # coordinated pelvic twist) rather than opposite ways. FK-checked to still plant forward.
+            table[:, l_yaw] = table[:, l_yaw] + yaw_amp * wave
+            table[:, r_yaw] = table[:, r_yaw] + yaw_amp * wave
+
         # Clamp into the URDF joint limits (with margin): the official knee keyframes peak at
         # 1.056 rad vs the URDF's 0.9 limit, and several limits are asymmetric (e.g. thigh roll
         # -1.5..+0.15) -- unclamped, those channels pin at their limits ("all angles at max",
@@ -209,15 +290,80 @@ class PlenIssacEnv(DirectRLEnv):
         table = torch.clamp(table, min=lo.unsqueeze(0), max=hi.unsqueeze(0))
         return table
 
+    def _sample_ref(self, phase: torch.Tensor) -> torch.Tensor:
+        """Linearly interpolate the reference table at `phase` (N,) -> UNSCALED joint targets (N, 12).
+
+        The single shared implementation for every reference consumer (imitation reward, deviation
+        termination, RSI reset pose, residual-mode feedforward) -- previously sample-coded in three
+        places that could drift apart. Callers apply their own amplitude scaling.
+        """
+        n_samples = self._gait_ref_table.shape[0]
+        idx = phase * n_samples
+        i0 = idx.long().clamp(max=n_samples - 1)
+        i1 = (i0 + 1) % n_samples
+        frac = (idx - i0.float()).unsqueeze(-1)
+        return self._gait_ref_table[i0] * (1.0 - frac) + self._gait_ref_table[i1] * frac
+
+    def _standing_mask(self) -> torch.Tensor:
+        """(N,) bool: env is commanded to STAND -- every command channel inside its deadband.
+
+        Stateless on purpose (recomputed from the live commands wherever needed) so it can never
+        go stale across resets. With both deadbands at 0.0 the strict '<' makes this all-False,
+        disabling the stand-mode machinery entirely (pre-2026-07-16 behavior). Deadbands are
+        compared against the ACTUAL (curriculum-scaled) command, matching what every reward sees.
+        """
+        cfg = self.cfg
+        return (
+            (self._commands[:, 0].abs() < cfg.stand_cmd_deadband_lin)
+            & (self._commands[:, 1].abs() < cfg.stand_cmd_deadband_lin)
+            & (self._commands[:, 2].abs() < cfg.stand_cmd_deadband_ang)
+        )
+
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._previous_previous_actions = self._previous_actions.clone()
         self._previous_actions = self._actions.clone()
         self._actions = actions.clone()
-        # a(t) = scaled action + default pose offset (paper eq. 1's "latest scaled action")
-        self._target_joint_pos = self.cfg.action_scale * self._actions + self._default_leg_joint_pos
 
-        # advance the gait clock once per policy step
-        self._gait_phase = (self._gait_phase + self.step_dt / self.cfg.gait_cycle_time_s) % 1.0
+        # advance the gait clock FIRST (moved ahead of the target computation for Path B,
+        # 2026-07-16): the residual feedforward must sample the same phase the reward and
+        # termination checks score against after this step -- using the stale phase would be a
+        # one-policy-step reference lag. A no-op reordering for pure-policy mode, whose target
+        # doesn't depend on phase. FROZEN for stand-commanded envs: a ticking clock at zero
+        # command is pure noise input (see cfg stand_cmd_deadband_*). Commands are per-episode
+        # constant (resampled only in _reset_idx), so an env is stand/walk for its whole episode
+        # and the freeze never creates a mid-episode phase discontinuity; if commands ever become
+        # resampled mid-episode, freezing still holds the phase CONTINUOUS at the freeze point
+        # (no jump on freeze or resume by construction).
+        advanced = (self._gait_phase + self.step_dt / self.cfg.gait_cycle_time_s) % 1.0
+        self._gait_phase = torch.where(self._standing_mask(), self._gait_phase, advanced)
+
+        amp = torch.clamp(self._commands[:, 0].abs() / self.cfg.imitation_full_speed, max=1.0)
+        if self.cfg.residual_mode:
+            # Path B (HANDOFF §4): a(t) = default + amp_eff*ref(phase) + action_scale*action.
+            # Zero action = track the (speed-scaled) reference exactly; the policy learns
+            # corrections/stabilization, not the swing itself. amp_eff ramps 0->amp over
+            # ref_amp_ramp_s after NON-RSI resets (episode_length_buf is 0 on the first post-reset
+            # step) so a standing start is never step-commanded onto a mid-swing reference; RSI
+            # envs start ON the reference with matching joint velocity and skip the ramp. Inside
+            # the stand deadband amp=0, so the feedforward vanishes and zero action holds default.
+            ramp = torch.clamp(
+                self.episode_length_buf.float() * self.step_dt / self.cfg.ref_amp_ramp_s, max=1.0
+            )
+            amp_eff = amp * torch.where(self._rsi_started, torch.ones_like(ramp), ramp)
+            self._target_joint_pos = (
+                self._default_leg_joint_pos
+                + amp_eff.unsqueeze(-1) * self._sample_ref(self._gait_phase)
+                + self.cfg.action_scale * self._actions
+            )
+        else:
+            # a(t) = scaled action + default pose offset (paper eq. 1's "latest scaled action")
+            amp_eff = amp
+            self._target_joint_pos = self.cfg.action_scale * self._actions + self._default_leg_joint_pos
+        # what imitation reward + deviation termination must score against THIS step: the
+        # amplitude the feedforward is actually executing (ramped in residual mode). Scoring the
+        # un-ramped full reference during the ramp window would charge the policy for a gap the
+        # env itself created -- and could spuriously trip the deviation cull right at grace expiry.
+        self._ref_amp_eff = amp_eff
 
     def _apply_action(self) -> None:
         # runs every physics substep (1000 Hz): EMA filter converges toward the held target a(t)
@@ -247,10 +393,21 @@ class PlenIssacEnv(DirectRLEnv):
     def _target_contact_flags(self) -> torch.Tensor:
         """Simple alternating walk-in-place gait clock: left foot stance for phase<0.5, right foot
         stance for phase>=0.5. Placeholder for Phase 3's "contact state" reward target; not a
-        learned/curriculum gait."""
+        learned/curriculum gait.
+
+        Stand-commanded envs (2026-07-16) get BOTH-feet-stance instead: the alternating clock is
+        phase-gated but was never command-gated, so at zero command it still declared one foot
+        "should be airborne" -- standing on both feet earned only 1/2 of contact_state (weight 1.5)
+        and feet_clearance kept paying for lifts, an active in-place-march incentive exactly where
+        the policy should stand still. Both-stance also makes stance_feet_slip cover both feet at
+        stand (any foot dragging while standing is now charged, correctly).
+        """
         left_stance = (self._gait_phase < 0.5).float()
         right_stance = 1.0 - left_stance
-        return torch.stack([left_stance, right_stance], dim=-1)
+        flags = torch.stack([left_stance, right_stance], dim=-1)
+        return torch.where(
+            self._standing_mask().unsqueeze(-1), torch.ones_like(flags), flags
+        )
 
     def _uniform_noise(self, width: int, scale: float) -> torch.Tensor:
         """Table II convention: additive noise ~ U(-scale, scale)."""
@@ -300,6 +457,12 @@ class PlenIssacEnv(DirectRLEnv):
             ),
             dim=-1,
         )
+        # stand-commanded envs (2026-07-16): clock obs zeroed, not merely frozen. (0,0) is a
+        # signature no running clock can produce (sin^2+cos^2 = 1 while ticking), so "stand" is
+        # linearly separable from every gait phase instead of aliasing with whatever value the
+        # frozen phase happens to hold (RSI could freeze it anywhere). The deployed Pi controller
+        # must implement the same rule: cmd inside deadband -> publish (0,0), freeze its clock.
+        gait_clock = gait_clock * (~self._standing_mask()).float().unsqueeze(-1)
 
         proprio = torch.cat(
             (
@@ -376,6 +539,18 @@ class PlenIssacEnv(DirectRLEnv):
         ang_vel_err = torch.square(ang_vel_b[:, 2] - self._commands[:, 2])
         r_ang_vel_tracking = torch.exp(-50.0 * ang_vel_err) * cfg.rew_ang_vel_tracking * dt
 
+        # -- forward progress (2026-07-13): a LINEAR, direction-aware reward for ACTUALLY translating
+        # in the commanded direction. lin_vel_tracking's exp(-50*err^2) saturates and pays a standing
+        # -- or, as GUI-confirmed, a slightly-backward-drifting -- robot most of its value at low
+        # commands, so every run settles into an in-place march (feet lift, body doesn't move). This
+        # term has no such plateau: it pays in proportion to forward speed up to the commanded speed
+        # and CHARGES for moving against the command (the observed backward drift). Zero command =>
+        # sign(cmd)=0 => term is exactly 0, so standing on a zero command is never punished.
+        cmd_x = self._commands[:, 0]
+        progress = lin_vel_b[:, 0] * torch.sign(cmd_x)  # + toward command, - against it
+        progress = torch.clamp(progress, min=-torch.abs(cmd_x), max=torch.abs(cmd_x))
+        r_forward_progress = progress * cfg.rew_forward_progress * dt
+
         # -- posture / velocity penalties --
         r_base_rotation = torch.sum(torch.square(gravity_b[:, :2]), dim=1) * cfg.rew_base_rotation * dt
         base_height = self.robot.data.root_pos_w[:, 2]
@@ -433,6 +608,27 @@ class PlenIssacEnv(DirectRLEnv):
             torch.sum(feet_slip * is_stance.float(), dim=1) * cfg.rew_stance_feet_slip * dt
         )
 
+        # -- foot placement (2026-07-13): the only term that rewards STRIDE rather than body
+        # velocity. Every velocity-based carrot (lin_vel_tracking, forward_progress) can be
+        # near-satisfied by an in-place march with a slipping stance foot; this one cannot: it
+        # pays once per touchdown, proportional to how far AHEAD of the other foot the landing
+        # foot is along the base heading (and charges for landing behind it -- the in-place /
+        # backward-drift pattern). Event reward, so not dt-scaled. sign(cmd)=0 => zero-command
+        # standing is untouched.
+        qw, qx, qy, qz = self.robot.data.root_quat_w.unbind(-1)
+        heading = torch.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+        fwd_w = torch.stack((torch.cos(heading), torch.sin(heading)), dim=1)  # (N, 2) world xy
+        feet_lead = torch.sum(
+            (feet_pos_w[:, :, :2] - feet_pos_w[:, [1, 0], :2]) * fwd_w.unsqueeze(1), dim=-1
+        )  # (N, 2) each foot's lead over the other along heading [m]
+        feet_lead = torch.clamp(
+            feet_lead * torch.sign(cmd_x).unsqueeze(1),
+            min=-cfg.foot_placement_max_lead, max=cfg.foot_placement_max_lead,
+        )
+        r_foot_placement = (
+            torch.sum(feet_lead * first_contact.float(), dim=1) * cfg.rew_foot_placement
+        )
+
         # -- proximity penalties (corrected direction + PLEN-scale decay length; see cfg) --
         def proximity_violation(dist: torch.Tensor, margin: float) -> torch.Tensor:
             return torch.exp(torch.clamp(margin - dist, max=0.0) / cfg.proximity_decay_len)
@@ -453,8 +649,18 @@ class PlenIssacEnv(DirectRLEnv):
             + proximity_violation(rf_lk_dist, cfg.min_foot_knee_distance)
         ) * cfg.rew_foot_knee_distance * dt
 
+        # -- reference-gait sample (shared by joint_positions, the hip-yaw penalty, and imitation) --
+        # scaled by _ref_amp_eff (set in _pre_physics_step this same step): in residual mode that
+        # includes the post-reset ramp, so the reward scores the reference actually being executed.
+        ref = self._sample_ref(self._gait_phase) * self._ref_amp_eff.unsqueeze(-1)
+
         # -- joint-space penalties --
-        r_joint_positions = torch.sum(torch.abs(joint_pos_rel), dim=1) * cfg.rew_joint_positions * dt
+        # joint_positions penalizes deviation from the REFERENCE gait (2026-07-15), NOT the default
+        # pose. Penalizing |q - q_default| directly fought imitation -- the reference's large knee/hip
+        # swings ARE deviations from default, so a static squat scored better than tracking the knee
+        # (GUI: policy held the knee still -- "only learned the ankle"). Charging |q - ref| instead
+        # makes following the swing free; only motion BEYOND the reference is penalized.
+        r_joint_positions = torch.sum(torch.abs(joint_pos_rel - ref), dim=1) * cfg.rew_joint_positions * dt
         r_joint_velocities = torch.sum(torch.square(joint_vel), dim=1) * cfg.rew_joint_velocities * dt
         r_joint_accelerations = torch.sum(torch.square(joint_acc), dim=1) * cfg.rew_joint_accelerations * dt
         r_joint_torques = torch.sum(torch.square(joint_torque), dim=1) * cfg.rew_joint_torques * dt
@@ -471,9 +677,11 @@ class PlenIssacEnv(DirectRLEnv):
         # negative and the least-bad policy is to freeze (observed in the 300-iter validation).
         r_alive = (~self.reset_terminated).float() * cfg.rew_alive * dt
 
-        # -- hip-yaw penalty: squared deviation of the two hip-yaw joints from their default (0),
-        # to kill the ±90° foot-splay exploit. Gentle near 0, strong at the ±1.57 limits.
-        hip_yaw_rel = joint_pos_rel[:, self._hip_yaw_local]
+        # -- hip-yaw penalty: squared deviation of the two hip-yaw joints from their REFERENCE yaw
+        # (v8: the reference now carries a pelvic-rotation yaw; penalizing deviation from 0 would
+        # cancel it). Still kills the ±90° foot-splay exploit -- it now punishes yaw BEYOND the
+        # reference (and the reference itself is amp-scaled, so a zero command keeps yaw at 0).
+        hip_yaw_rel = joint_pos_rel[:, self._hip_yaw_local] - ref[:, self._hip_yaw_local]
         r_hip_yaw = torch.sum(torch.square(hip_yaw_rel), dim=1) * cfg.rew_hip_yaw * dt
 
         # -- reference-gait imitation (2026-07-11): every pure-RL run converged to a planted-feet
@@ -482,17 +690,16 @@ class PlenIssacEnv(DirectRLEnv):
         # keyframe cycle (sign-calibrated; see _build_gait_ref_table), amplitude-scaled by
         # commanded speed (zero command => reference = default pose = stand). Deviation from
         # Katayama's pure-RL recipe, forced by MG90S-class actuator dynamics.
-        n_samples = self._gait_ref_table.shape[0]
-        idx = self._gait_phase * n_samples
-        i0 = idx.long().clamp(max=n_samples - 1)
-        i1 = (i0 + 1) % n_samples
-        frac = (idx - i0.float()).unsqueeze(-1)
-        ref = self._gait_ref_table[i0] * (1.0 - frac) + self._gait_ref_table[i1] * frac
-        amp = torch.clamp(torch.abs(self._commands[:, 0]) / cfg.imitation_full_speed, max=1.0)
-        ref = ref * amp.unsqueeze(-1)
-        imitation_err = torch.sum(torch.square(joint_pos_rel - ref), dim=1)
+        imitation_err = torch.sum(torch.square(joint_pos_rel - ref), dim=1)  # ref sampled above
         r_gait_imitation = (
             torch.exp(-cfg.imitation_exp_coeff * imitation_err) * cfg.rew_gait_imitation * dt
+        )
+        # telemetry only, NOT a reward term (kept out of the rewards dict so it can't leak into the
+        # summed reward): time-integrated mean |q - ref| over just the two knee joints. Logged as
+        # Episode_Reward/knee_abs_err by the standard episode-sums loop; the Path A kill-gate reads
+        # this curve (down = knee starting to track; flat at the v7/v9 level = still static).
+        self._episode_sums["knee_abs_err"] += (
+            torch.mean(torch.abs(joint_pos_rel[:, self._knee_local] - ref[:, self._knee_local]), dim=1) * dt
         )
 
         # -- termination (not dt-scaled: one-time penalty, not a rate) --
@@ -502,6 +709,7 @@ class PlenIssacEnv(DirectRLEnv):
             "alive": r_alive,
             "hip_yaw": r_hip_yaw,
             "gait_imitation": r_gait_imitation,
+            "forward_progress": r_forward_progress,
             "lin_vel_tracking": r_lin_vel_tracking,
             "ang_vel_tracking": r_ang_vel_tracking,
             "base_rotation": r_base_rotation,
@@ -513,6 +721,7 @@ class PlenIssacEnv(DirectRLEnv):
             "feet_air_time": r_feet_air_time,
             "feet_clearance": r_feet_clearance,
             "stance_feet_slip": r_stance_feet_slip,
+            "foot_placement": r_foot_placement,
             "feet_distance": r_feet_distance,
             "knee_distance": r_knee_distance,
             "foot_knee_distance": r_foot_knee_distance,
@@ -540,7 +749,20 @@ class PlenIssacEnv(DirectRLEnv):
             torch.max(torch.norm(net_contact_forces[:, :, self._torso_body_id], dim=-1), dim=1)[0] > 1.0, dim=1
         )
 
-        died = tilted | torso_contact
+        # DeepMimic reference-deviation termination (2026-07-13): die if the leg pose strays too far
+        # from the (speed-scaled, FORWARD) reference. This makes the in-place march non-survivable
+        # (its err ~1.5-2 >> threshold), so the policy must stay ON the forward gait to live -- the
+        # missing lever that broke every prior in-place local optimum. Self-gating: at low commands
+        # amp->0 so ref->0 and standing has ~0 error (never culled); the cull strengthens as the
+        # curriculum raises the commanded speed. A short grace period spares freshly-reset envs.
+        ref = self._sample_ref(self._gait_phase) * self._ref_amp_eff.unsqueeze(-1)
+        joint_pos_rel = self.robot.data.joint_pos[:, self._leg_dof_idx] - self._default_leg_joint_pos
+        imitation_err = torch.sum(torch.square(joint_pos_rel - ref), dim=1)
+        ref_deviation = (imitation_err > self.cfg.imitation_term_err_threshold) & (
+            self.episode_length_buf > 10
+        )
+
+        died = tilted | torso_contact | ref_deviation
         return died, time_out
 
     def _reset_idx(self, env_ids: Sequence[int] | None):
@@ -556,6 +778,7 @@ class PlenIssacEnv(DirectRLEnv):
         self._processed_joint_pos[env_ids] = self._default_leg_joint_pos[env_ids]
         self._servo_target[env_ids] = self._default_leg_joint_pos[env_ids]
         self._gait_phase[env_ids] = 0.0
+        self._rsi_started[env_ids] = False  # default: fresh standing reset -> residual amp ramps in
 
         # resample per-episode sensor bias (Table IV) and system delay
         num_reset = len(env_ids)
@@ -600,7 +823,7 @@ class PlenIssacEnv(DirectRLEnv):
         # joint state: default pose (zero pose, all 18 joints -- arms included, held by their
         # own high-stiffness actuator group)
         joint_pos = self.robot.data.default_joint_pos[env_ids].clone()
-        joint_vel = self.robot.data.default_joint_vel[env_ids]
+        joint_vel = self.robot.data.default_joint_vel[env_ids].clone()
 
         # Reference State Initialization (DeepMimic RSI, 2026-07-12): start a fraction of episodes
         # MID-GAIT in the (speed-scaled) reference pose at a random phase. Without this the policy
@@ -609,12 +832,17 @@ class PlenIssacEnv(DirectRLEnv):
         # RSI makes the policy EXPERIENCE swing states from step 0, so it learns they are
         # recoverable and the value function propagates through the whole gait cycle.
         rsi_mask = torch.rand(num_reset, device=self.device) < self.cfg.rsi_probability
+        # stand-commanded envs never RSI (2026-07-16): with amp ~ 0 there is no gait to drop into
+        # (the RSI pose is ~default anyway) and their phase clock is frozen -- they should start,
+        # and stay, standing. Commands for env_ids were just resampled above, so the mask is fresh.
+        rsi_mask &= ~self._standing_mask()[env_ids]
         if rsi_mask.any():
             rsi_env_ids = env_ids[rsi_mask] if torch.is_tensor(env_ids) else torch.tensor(
                 env_ids, device=self.device
             )[rsi_mask]
             phase = torch.rand(len(rsi_env_ids), device=self.device)
             self._gait_phase[rsi_env_ids] = phase
+            self._rsi_started[rsi_env_ids] = True  # residual mode: no amplitude ramp -- already ON the reference
             n_s = self._gait_ref_table.shape[0]
             tbl_idx = (phase * n_s).long().clamp(max=n_s - 1)
             amp = torch.clamp(
@@ -624,9 +852,17 @@ class PlenIssacEnv(DirectRLEnv):
             cols = torch.as_tensor(self._leg_dof_idx, device=self.device)
             rsi_leg_pos = (
                 joint_pos[rows[:, None], cols[None, :]]
-                + self._gait_ref_table[tbl_idx] * amp.unsqueeze(-1)
+                + self._sample_ref(phase) * amp.unsqueeze(-1)
             )
             joint_pos[rows[:, None], cols[None, :]] = rsi_leg_pos
+            # DeepMimic velocity RSI (2026-07-13): also start with the reference's JOINT VELOCITY
+            # (d ref / d t = d ref / d phase * 1/cycle_time), so a mid-gait start CONTINUES the gait
+            # instead of stalling at a swing pose and collapsing. Without this the leg is placed
+            # mid-swing but motionless and immediately falls out of the reference.
+            i1 = (tbl_idx + 1) % n_s
+            dref_dphase = (self._gait_ref_table[i1] - self._gait_ref_table[tbl_idx]) * n_s
+            rsi_leg_vel = dref_dphase * amp.unsqueeze(-1) / self.cfg.gait_cycle_time_s
+            joint_vel[rows[:, None], cols[None, :]] = rsi_leg_vel
             # align the whole actuator pipeline with the RSI pose, else the PD yanks the leg
             # back toward default on the first substeps and knocks the robot over
             self._target_joint_pos[rsi_env_ids] = rsi_leg_pos
@@ -641,6 +877,10 @@ class PlenIssacEnv(DirectRLEnv):
         default_root_state[:, :3] += self.scene.env_origins[env_ids]
         default_root_state[:, 0] += sample_uniform(-0.05, 0.05, (num_reset,), self.device)
         default_root_state[:, 1] += sample_uniform(-0.05, 0.05, (num_reset,), self.device)
+        # DeepMimic velocity RSI: give mid-gait starters forward base momentum ~ their command
+        # (world x ~ body forward at spawn), so they continue the forward gait instead of stalling.
+        if rsi_mask.any():
+            default_root_state[rows, 7] = self._commands[rsi_env_ids, 0]
 
         self.robot.write_root_pose_to_sim(default_root_state[:, :7], env_ids)
         self.robot.write_root_velocity_to_sim(default_root_state[:, 7:], env_ids)

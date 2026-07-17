@@ -392,3 +392,152 @@ in the archive's `git/` diff and `params/env.yaml`).
    `action_smoothness`/`action_rate` penalties are near-zero (-0.01); the lightly-loaded swing
    ankle/toe chatters, amplified by actuator backlash (0.0262 rad) + EMA + slew. Deferred; fix by
    a targeted smoothness/ankle-velocity penalty (careful not to over-smooth away the stepping).
+
+## Phase 6 stage-2: forward-travel root cause found (2026-07-16) -- knee-speed plant limit
+
+Nine reward/reference attempts (v1-v9, 2026-07-13/15) all still marched in place. The v6-v9
+session GUI-diagnosed the proximate symptom: policy holds a STATIC KNEE, only actuates the ankle.
+This session (no GPU used -- pure arithmetic, independently re-derived by a Plan agent from the
+raw keyframe JSON, numbers matched to 2 decimals) found *why*, and it is the same failure class as
+the stage-1 balance bug above: **a servo torque/damping saturation ceiling, not a reward-shaping
+problem.**
+
+**The formula** (documented in `assets/plen.py`'s own actuator comment, the same one that explains
+the stage-1 Kd=0.6 bug): PhysX's implicit position drive applies
+`tau = clamp(Kp*(target-q) - Kd*qdot, +-effort_limit)`. Once saturated, the joint's terminal speed
+caps at `effort_limit / Kd`, independent of how far ahead the target is. At the (pre-fix)
+`damping=0.05`, `effort_limit_sim=0.18`: ceiling = 0.18/0.05 = **3.6 rad/s** (2.4 rad/s at the
+actuator-gain DR's old worst case, `damping_distribution_params=(0.5,1.5)`).
+
+**The reference gait's actual per-joint speed demand** (measured this session by rebuilding
+`_build_gait_ref_table`'s 160-sample table in isolation, at the trained `ref_sagittal_gain=1.4`
+plus `ref_ankle_pushoff`/`ref_hip_yaw_amp`): knee peak **4.89-5.97 rad/s** (still 4.27 rad/s even
+at gain 1.0, i.e. the *unamplified* official reference), hip pitch 3.43-3.46 rad/s, ankle pitch
+2.97 rad/s, rolls/yaws <=1.4 rad/s.
+
+**The knee demand is 1.4-2.5x the plant's ceiling in every configuration ever trained.** Ankle
+demand is always feasible; hip is feasible only below-median damping DR draws. This exactly
+predicts the observed pattern (ankle moves, hip half-moves, knee stays static) and explains why
+v9's reward re-referencing (`|q-ref|` instead of `|q-default|`, which correctly stopped
+*penalizing* knee motion) still didn't produce knee motion -- the constraint was never the reward
+function's shape, it was physical infeasibility.
+
+**Fix (spec'd, not yet applied -- see `HANDOFF.md` for the full validation protocol before
+retraining):** `damping` 0.05 -> 0.017 (= `effort_limit_sim / velocity_limit_sim` =
+0.18/10.5, which makes the saturated torque-speed line land exactly on the MG90S datasheet curve
+-- more physically faithful, not a hack) + tighten `damping_distribution_params` (0.5,1.5) ->
+(0.7,1.3) so the DR worst case keeps ~20% margin over the 5.97 rad/s knee demand instead of ~5%.
+Validate with two cheap fixed-base/zero-action probes before spending any GPU-hours on retraining
+-- full spec, thresholds, and the retrain sequencing (conservative resume first, residual-action
+fallback second) are in `HANDOFF.md`, not duplicated here.
+
+## Phase 6 stage-2: knee-speed plant-limit theory REFUTED by its own control probe (2026-07-16)
+
+The section above is preserved as a documented negative result -- **its theory is wrong. Do not
+apply the damping fix.** The pre-registered control run of the validation protocol (Probe B,
+`scripts/rsl_rl/pd_track_probe.py`, fixed-base open-loop drive of the full-amplitude reference
+through the real actuator path) was run at the OLD `damping=0.05` and PASSED decisively -- the
+exact outcome the protocol defined as "the whole root-cause theory is wrong, stop":
+
+| joint (worst of L/R) | amp_ratio | peak \|qdot\| | rms_err | sat_duty |
+|---|---|---|---|---|
+| knee | **0.950** | **5.28-7.00 rad/s** | 0.030 rad | **0.000** |
+| hip pitch | 0.937 | 3.23-4.03 | 0.026 | 0.000 |
+| ankle pitch | 0.919 | 2.33 | 0.027 | 0.000 |
+
+(warm-up 1 cycle + 3 measured; sim damping verified 0.05 via actuator readback; sat_duty =
+fraction of steps with |applied_torque| >= 0.175 Nm -- **zero on all 12 joints**.)
+
+**Why the arithmetic was wrong:** `effort_limit/Kd` is where the *saturated* torque-speed line
+crosses zero -- it is a speed ceiling ONLY under stall-level load (drive pinned at the 0.18 Nm
+cap). Tracking a moving target instead settles at `err ~ (Kd*qdot + tau_load)/Kp`; an airborne
+swing's load is ~0.01 Nm << 0.18, the clamp never engages (sat_duty 0.000 measured), and the servo
+happily sustains 7 rad/s with ~0.02 rad of lag. The stage-1 Kd=0.6 bug was real but its mechanism
+is different (damping term alone saturating the cap while *regulating* near err~0, destroying pose
+hold); extrapolating it to a hard tracking-speed ceiling was the error. The "independent" Plan-
+agent verification re-derived the same formula from the same false premise -- correlated, not
+independent. The empirical control probe was the only real test, and the protocol's pre-registered
+stop condition did exactly its job (saved a 3 h GPU run on a dead theory).
+
+**Consequences:**
+- `damping=0.017` + DR `(0.7,1.3)` (briefly applied to the tree ahead of protocol order) were
+  REVERTED same-day to `0.05` / `(0.5,1.5)`. No training was launched. Old checkpoints remain
+  valid on the unchanged plant.
+- The static-knee blocker is therefore a LEARNING/REWARD-LANDSCAPE problem, not physics. Note v4
+  historically TRACKED a swinging knee (its `gait_imitation` sat near ceiling at gain 1.0), so
+  even the "policy can't reach |action|~3" exploration story is weakened -- the v7/v9 static knee
+  looks like a basin/landscape artifact of the post-amplification lineage.
+- Per the protocol's own pre-registered branch, the honest next lever is **Path B (residual action
+  space)**: zero-action = perfect tracking by construction, which both removes any reachability
+  question AND directly answers "does the amplified reference produce forward travel at all when
+  tracked faithfully" -- see HANDOFF.md Path B spec (still valid; its motivation survives the
+  plant theory's death). Needs user sign-off (~7 h from scratch).
+- Tools left in the tree: `pd_track_probe.py` (working, validated); `action_reach_probe.py`
+  (from the interrupted session that first saw this result: its `required`/`expl_std` outputs are
+  sound, but its rollout action stats are marked UNRELIABLE in-file -- unresolved runaway issue;
+  don't trust them without fixing that first). New `Episode_Reward/knee_abs_err` TensorBoard
+  telemetry (mean |q-ref| over the two knees) added to the env for any future knee-tracking run.
+
+## Stand-mode audit: phase clock & transition smoothness (2026-07-16, user-requested review)
+
+Audited two edge risks around the reference generator ahead of Path B: (1) does the gait phase
+clock freeze / get masked at zero command; (2) are stand/walk transitions smooth enough to avoid
+torque-spiking target discontinuities.
+
+**Risk 1 — CONFIRMED, worse than asked, FIXED.** Pre-fix: `_gait_phase` advanced unconditionally
+and the sin/cos clock obs was never masked, so a stand-commanded robot received a strong periodic
+input correlated with nothing (jitter driver, and untrained-for: cmd_x ~ U(0, 0.05·scale) almost
+never samples ~0, so the policy never learned to ignore it). Worse, the audit found the clock's
+REWARD side was only half command-gated: `swing_contact`/imitation/`joint_positions`/`hip_yaw`
+are amp-gated, but **`contact_state` (weight 1.5) and `feet_clearance` (0.5) are phase-gated
+only** — at zero command the alternating clock still declared one foot "should be airborne", so
+standing on both feet earned 1/2 of contact_state while in-place marching earned 2/2: **an active
+~0.75/s march incentive exactly at stand** (one more root of the march-in-place attractor, live at
+every near-zero command). Fix (all gated by new cfg `stand_cmd_deadband_lin=0.005` m/s /
+`stand_cmd_deadband_ang=0.05` rad/s; both 0.0 = old behavior): per-env stand mask (all three
+command channels inside deadband, stateless `_standing_mask()`), phase clock FROZEN, clock obs
+zeroed — (0,0) is off the unit circle every running clock lives on, so stand is a linearly
+separable signature rather than an aliased frozen phase — target-contact flags forced both-stance
+(contact_state now pays standing 2/2; feet_clearance's lift carrot gone at stand;
+stance_feet_slip now covers both feet), and stand envs excluded from RSI. `feet_air_time` left
+un-gated deliberately: its 0.2 s threshold makes stand-hops strictly negative already. OBS
+CONTRACT CHANGE: pre-existing checkpoints see a shifted input at near-zero commands — meant for
+from-scratch runs (Path B). Deploy rule for the Pi: cmd inside deadband -> freeze clock, publish
+(0,0). Validated by `$CLAUDE_JOB_DIR/tmp/stand_smoke.py` (log `~/isaac_logs/stand_smoke.log`):
+8/8 assertions PASS (stand: mask/frozen phase/zero obs/both-stance; walk: mask off/phase rate
+exact/unit-circle obs/alternating flags).
+
+**Risk 2 — already sound, no code change.** There are no discrete Stand/Step/Walk modes to
+switch: commands are resampled ONLY in `_reset_idx` (verified: sole `_commands` writes), so
+amplitude `amp = |cmd_x|/0.04` is per-episode constant — no mid-episode reference-amplitude step
+exists. Any target discontinuity (policy or future residual feedforward) already passes a
+three-stage low-pass faithful to the real servo: delay ring buffer -> EMA (`ema_alpha=0.6` per
+1 kHz substep) -> MG90S proxy slew limit (10.47 rad/s = 0.0105 rad/substep max step) + backlash
+(0.0262 rad), and PhysX clamps torque at `effort_limit_sim=0.18` Nm regardless. Residual-mode
+(Path B) reset discontinuity is covered by the spec'd `ref_amp_ramp_s`; a new HANDOFF §4 bullet
+records the stand-deadband interplay + the rule that any future mid-episode command resampling
+must also ramp stand<->walk transitions.
+
+## Phase 6 stage-2 SOLVED: v10 residual action space WALKS FORWARD (2026-07-17)
+
+**USER GUI VERDICT: WALKS FORWARD** — first real net forward translation in ten attempts.
+Path B per HANDOFF §4, implemented and trained same-day after the plant-theory refutation above:
+`residual_mode=True` (target = default + amp_eff·ref(phase) + 0.25·action, zero action = track
+the reference), `_sample_ref()` shared by all four reference consumers, phase advance moved ahead
+of target computation, `ref_amp_ramp_s=1.0` non-RSI ramp (`_rsi_started`), `_ref_amp_eff`
+consistency (reward + cull score the executed, ramped reference), stand-mode deadband machinery
+(previous section). Probe/GUI scripts force `residual_mode=False`; v10 checkpoints replay with
+True; never `--resume` across the flag. Residual smoke 7/7 before launch (zero-action feedforward
+tracked, worst-joint amp_ratio 0.826; max imitation_err 0.013 vs the 3.0 cull; stand held).
+
+Run `2026-07-16_23-18-37`: from scratch, 6000 iters, 4096 envs, seed 0, ~6.7 h. Gates: +300
+passed (ep_len 650->1035, imitation ~45x v9, knee_abs_err 0.014-0.02 = knee tracking from the
+start); +1500 kill-gate passed ~5x over threshold (forward_progress 0.065-0.098 vs the 0.016
+bar); final forward_progress peaked 0.120 @ iter 2500, settled 0.06-0.10, knee_abs_err tightened
+to 0.034, cmd_scale equilibrium ~0.76, noise_std 0.10. Archived
+**`logs/stages/stage2_walking_v2/`** (README there: mechanism, telemetry, replay + Pi deployment
+notes — the ONNX actor alone is NOT a controller under residual mode, the deploy loop must
+reproduce feedforward + clock + deadband; `--dump_ref` bundling still to implement). Remaining
+rough edges for the next stage: cmd curriculum sits at ~0.76 (not 1.0), late-run ep_len ~780
+(falls at the equilibrium), DR still at gait-acquisition (reduced) levels — ramp toward Table IV
+before calling the teacher policy done.

@@ -64,12 +64,12 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
         clip_param=0.2,
-        entropy_coef=0.005,  # standard exploration bonus. Run-1's noise_std blow-up (1.0->2.22,
-        # never converged) was diagnosed live as "over-exploration" and countered by zeroing this --
-        # but the real root cause was the BROKEN mass model (phantom 1kg base_footprint + 40g leg
-        # placeholders made a 1.5kg top-heavy robot the 0.18Nm servos could never balance, so reward
-        # was always deep-negative and PPO had no gradient toward standing). With mass corrected to
-        # 0.36kg, restore normal exploration so the policy can actually discover a balancing action.
+        entropy_coef=0.001,  # 0.005 -> 0.001 (2026-07-13, v5): with the reward landscape flat
+        # around the in-place-march optimum, 0.005 pumped noise_std to 1.33 by v4's end; the huge
+        # std kept per-update KL above target, so the adaptive schedule pinned the LR at its 1e-5
+        # floor -- a self-locking "high noise, no learning" state. 0.001 keeps a little pressure
+        # without re-inflating (std itself is reset to 0.5 in the resume checkpoint).
+        # (History: run-1's std blow-up to 2.22 was the broken 1.5kg mass model, since fixed.)
         num_learning_epochs=5,
         num_mini_batches=4,
         learning_rate=1.0e-3,

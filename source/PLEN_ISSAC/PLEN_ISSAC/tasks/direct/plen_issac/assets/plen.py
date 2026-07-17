@@ -57,8 +57,17 @@ PLEN_LEG_ACTUATOR_CFG = ImplicitActuatorCfg(
     # qdot > 0.3 rad/s -- routine during post-spawn settling), turning the servo into a bang-bang
     # torque source that could not hold even the zero pose: zero-action survival was ~62 steps,
     # identical to every trained-policy plateau. Empirical sweep 2026-07-11: kd=0.05 (and 0.1)
-    # stands indefinitely (64/64 envs > 8 s); kd=0.6 falls 64/64. cap/Kd now allows ~3.6 rad/s of
-    # damped joint speed before saturation.
+    # stands indefinitely (64/64 envs > 8 s); kd=0.6 falls 64/64.
+    # NOTE (2026-07-16, probe-validated): effort_limit/Kd = 0.18/0.05 = 3.6 rad/s is NOT a
+    # joint-speed ceiling while tracking a moving target -- that formula only binds when the drive
+    # must deliver the full 0.18 Nm (stall-level load). The fixed-base open-loop probe
+    # (scripts/rsl_rl/pd_track_probe.py) tracked the full stage-2 walk reference at THIS damping
+    # with knee peaks of 5.3-7.0 rad/s, rms err ~0.03 rad, and ZERO torque-cap saturation on all 12
+    # joints (an airborne-swing load is ~0.01 Nm << 0.18, so the clamp never engages and err stays
+    # ~(Kd*qdot + tau_load)/Kp ~ 0.02 rad). The "knee plant speed limit" theory of 2026-07-16 was
+    # falsified by its own pre-registered control probe (a briefly-applied damping=0.017 "fix" was
+    # reverted the same day); the stage-2 static-knee blocker is a learning/reward-landscape
+    # problem, not this actuator model.
     damping=0.05,
 )
 
