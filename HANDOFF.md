@@ -1,328 +1,104 @@
 # Session handoff — read this first
 
-> **⚠️ STOP — 2026-07-16 (late): the root-cause theory below is REFUTED.** The pre-registered
-> control probe (Probe B at the OLD kd=0.05) **PASSED** — knee amp_ratio 0.950, peak |q̇| 5.3–7.0
-> rad/s, rms 0.03 rad, torque-saturation duty **0.000 on all 12 joints**. Per this file's own stop
-> condition, that kills the plant-limit theory: `effort_limit/Kd` only caps speed under stall-level
-> load, and an airborne swing needs ~0.01 Nm ≪ 0.18. The damping fix (0.017 / DR (0.7,1.3)) was
-> briefly applied out of order by an interrupted session and has been **REVERTED** (0.05 /
-> (0.5,1.5)); **no training was launched**. The sections "THE ROOT CAUSE" and "THE FIX" below are
-> historical record only — do not execute them. The static knee is a learning/landscape problem;
-> the pre-registered fallback branch applies: **Path B (residual action space, §4 below — its spec
-> survives) is the recommended next lever, pending user go.** Full refutation write-up + probe
-> table: `NOTES_INSTALL.md` § "knee-speed plant-limit theory REFUTED". New tools/telemetry:
-> `pd_track_probe.py` (validated), `Episode_Reward/knee_abs_err` env metric,
-> `action_reach_probe.py` (rollout stats unreliable, see its header).
-
-> **✅ SOLVED (2026-07-17): v10 Path B WALKS FORWARD — USER GUI VERDICT.** First real net forward
-> travel of the project (v1–v9 marched in place). Run `2026-07-16_23-18-37`, from scratch, 6000
-> iters, `model_5999.pt`; archived **`logs/stages/stage2_walking_v2/`** (main checkout — README
-> there has the full mechanism, telemetry, replay + deployment notes). Milestone committed on the
-> worktree branch and ff-merged to master (user pushes manually). Key mechanism:
-> `residual_mode=True` → target = default + amp_eff·ref(phase) + 0.25·action (zero action = track
-> the reference; policy learns corrections only), after the plant-limit theory was refuted by its
-> own control probe. **Replay rule: v10+ checkpoints need `residual_mode=True`; pre-v10 need
-> False; never --resume across the flag. Probe scripts force False internally.** Final telemetry:
-> forward_progress 4–6× v9's best all second half (peak 0.120), knee_abs_err 0.034 (knee tracks),
-> cmd_scale equilibrium ~0.76. Next candidates: cmd curriculum toward 1.0 / speed range up, DR
-> ramp-back toward Table IV (mass/COM/push), ep_len consolidation (late-run ~780), then Phase 7
-> student distillation per PLAN.md.
-
-Last updated **2026-07-16**. Phase 6, **stage 2 ("make the robot walk FORWARD")**. Balance and
-foot-lift are solved; forward translation was blocked on a STATIC KNEE (previous session, v6→v9).
-**This session found the root cause by pure arithmetic (no GPU) and independently re-verified it
-with a Plan agent.** No code was changed and nothing was trained this session — that is the next
-model's job. Deep history: `NOTES_INSTALL.md`, `PLAN.md` (11-phase roadmap), `GUI_GUIDE.md`.
-Auto-memory: `~/.claude/projects/-home-dynamix-ws-PLEN-ISAAC/memory/MEMORY.md` (read
-`phase-status-plen.md`, `open-loop-probe-falling-artifact.md`).
+Last updated **2026-07-19**. Phase 6 (teacher) and Phase 7 (student distillation) **fully
+consolidated**. **Phase 8 (PPO fine-tune) is CODED, CPU-verified, GPU-smoke-verified, and its
+FT-init checkpoint is already built — it is ready to launch, needs only the user's go.** Deep
+history: `NOTES_INSTALL.md`, `PLAN.md` (11-phase roadmap), `GUI_GUIDE.md`, `PHASE7_DESIGN.md`,
+`PHASE8_DESIGN.md`. Auto-memory: `~/.claude/projects/-home-dynamix-ws-PLEN-ISAAC/memory/` (read
+`phase-status-plen.md`).
 
 ---
 
-## TL;DR — where we are
+## #1 NEXT ACTION — launch the Phase 8 PPO fine-tune (everything else is done)
 
-- **Stage 1 (balance): SOLVED & archived.** Servo damping Kd 0.6→0.05 (was saturating the 0.18 Nm cap).
-- **Stage 2 foot-lift: SOLVED (2026-07-12).** Alternating single-leg stance, GUI-verified. `model_6498`.
-- **Stage 2 FORWARD TRAVEL: blocker ROOT-CAUSED this session, fix not yet applied.** Nine
-  reward/reference attempts (v1–v9) all marched in place. The v6→v9 session GUI-diagnosed a STATIC
-  KNEE (policy only moves the ankle). **This session found why: the knee reference demands more
-  angular speed than the actuator model can physically deliver — a hard plant limit, not a reward
-  problem.** Same failure class as stage-1's Kd=0.6. **No amount of reward tuning can fix this.**
-  Full arithmetic below. **This is the #1 thing to do next: apply the fix, run the two cheap
-  validation probes, report the numbers to the user, get a go, then retrain.**
+Everything below the "user go" gate is already true: the FT-init checkpoint exists, an Isaac GPU
+smoke test passed cleanly, the pre-FT GUI baseline is recorded. **All that's missing is asking the
+user to launch the real run** (standing rule: sign-off before any GPU run >15-20 min — do not skip
+this, a prior session already asked and the user said "not yet, write a handoff instead").
 
-## THE ROOT CAUSE (confirmed twice independently — do not re-litigate, just fix it)
+**Launch command** (env activation block is below in "Environment activation"):
 
-PhysX's implicit position-drive actuator applies `τ = clamp(Kp·(target − q) − Kd·q̇, ±effort_limit)`.
-Once the drive saturates, the torque available to keep accelerating drops to zero at a **terminal
-speed = effort_limit / Kd** — a hard ceiling on how fast a joint can move, independent of how far
-the target has moved ahead of it. `assets/plen.py`'s own comment already documents this formula (it's
-exactly how stage-1's Kd=0.6 bug was diagnosed and fixed to 0.05).
+```bash
+python -u scripts/rsl_rl/train.py --task PLEN-Flat-StudentFT-v0 --headless --device cuda \
+  --num_envs 1024 --max_iterations 1500 --seed 0 \
+  --resume --load_run 00_init --checkpoint model_0.pt
+```
 
-At the current `damping=0.05` (`assets/plen.py:62`) and `effort_limit_sim=0.18` (`assets/plen.py:53`):
-**max sustainable joint speed = 0.18 / 0.05 = 3.6 rad/s**, dropping to **2.4 rad/s** at the worst
-case of the actuator-gain domain randomization (`damping_distribution_params=(0.5,1.5)`,
-`plen_issac_env_cfg.py:87`).
+This resumes from `logs/rsl_rl/plen_student_ft/00_init/model_0.pt` (the pre-built FT-init
+checkpoint — see below), which makes `TCNActorCritic.load_state_dict` take its `student.*→actor.*`
+remap branch and return `False`, so the run starts a FRESH optimizer at iteration 0 (not a real
+resume) — this is by design, verified by the GPU smoke test (see below).
 
-The reference gait (`_build_gait_ref_table`, `plen_issac_env.py:147`, built from
-`motions/46_Walk_Forward.json` with the current `ref_sagittal_gain=1.4`, `ref_ankle_pushoff=0.15`,
-`ref_hip_yaw_amp=0.15`, URDF-clamped) was rebuilt and measured exactly this session (Python, 160
-samples over the 1.58 s cycle — reproduced independently by a Plan agent from the raw keyframes,
-numbers match to 2 decimal places):
+**Gates while it runs** (from `PHASE8_DESIGN.md`):
+- **+300 sanity**: mean reward ≥ the iteration-0 value; `std` in 0.1–0.4; curriculum ≥0.89 not
+  regressing; adaptive LR not pinned at its floor. A crash below iter-0's reward = catastrophic
+  forgetting → kill and reassess (recovery ladder in Risks below).
+- **~800 kill-gate**: reward trending up, curriculum past ~0.92, `std` < 0.4.
+- **Final verdict = GUI A/B, not scalars** (project's own repeated lesson — Phase 6 v6-v9 and Phase
+  7 both had good scalars with GUI-visible failures). Compare: FT checkpoint vs the **pre-FT
+  baseline `model_1799.pt`** (v2 distill student, already GUI-verified this session — see below)
+  vs teacher `model_8400`. Success = walks ≥ teacher speed at cmd ~0.9, no new jitter, gait
+  character preserved.
 
-| joint | peak-to-peak amplitude | **peak required speed** |
-|---|---|---|
-| **knee** (`l/r_knee_shin`) | ±0.88 rad | **4.89 / 5.97 rad/s** (still 4.27 at `ref_sagittal_gain=1.0`, i.e. the UNAMPLIFIED official reference) |
-| hip pitch (`l/r_thigh_knee`) | ±0.83 rad | 3.43 / 3.46 rad/s |
-| ankle pitch (`l/r_shin_ankle`) | ±0.65 rad | 2.97 rad/s |
-| hip yaw / rolls | ≤0.49 rad | ≤1.4 rad/s |
+**If the user says go:** launch headless + backgrounded (`nohup ... &`, log to `~/isaac_logs/`),
+monitor via TensorBoard (`logs/rsl_rl/plen_student_ft/<new run dir>/`) and the gates above; DO NOT
+`--resume` a second time into `00_init` (it's a pseudo-checkpoint, not a real training history) —
+resume future interruptions from the run's own `logs/rsl_rl/plen_student_ft/<timestamp>/` dir
+instead, which will take the `load_state_dict → True` branch (real resume, optimizer restored).
 
-**The knee demands 4.9–6.0 rad/s. The plant ceiling is 2.4–3.6 rad/s. The knee reference is 1.4–2.5×
-faster than the actuator can ever move it, in EVERY configuration ever trained (even at gain 1.0,
-before any of v6–v9's amplification).** Ankle demand (2.97) is always feasible. Hip demand (3.43) is
-feasible only in envs sampling damping DR below ~0.94. **This exactly predicts the GUI symptom**:
-ankle moves (feasible), hip half-moves (marginal, DR-dependent), knee stays static (infeasible
-everywhere). v9's reward re-referencing (`|q−ref|` instead of `|q−default|`) correctly removed the
-force that *penalized* knee motion — and the knee still didn't move, because reward shape was never
-the constraint. **This is a plant/dynamics problem, structurally identical to stage-1's Kd bug.**
+## What's already done for Phase 8 (this session, 2026-07-18/19)
 
-A Plan agent independently re-derived all of this from the raw JSON and PhysX drive equations and
-additionally checked the fix for solver-stability subtleties — see "The fix" below, which folds in
-its corrections (the DR range and the stability analysis are agent-refined, not just the original
-session's guess).
+1. **Code**: `TCNActorCritic(ActorCritic)` in `agents/tcn_student_teacher.py` (actor = the existing
+   `TCNStudentNet`, critic = stock 114-dim MLP matching the teacher's shape exactly, so its weights
+   slot in); new `agents/rsl_rl_student_ft_cfg.py`; new gym id `PLEN-Flat-StudentFT-v0`; new env cfg
+   `PlenIssacStudentFTEnvCfg` (adaptive curriculum from 0.89); `play.py` export path generalized to
+   dispatch on any net with `.history_len` (student OR FT actor); `--dump_ref` now records
+   `student_history_len`/`frame_dim`. `train.py` needed **zero changes**. Full design rationale:
+   `PHASE8_DESIGN.md`.
+2. **CPU smoke** (`scripts/rsl_rl/test_tcn_actor_critic.py`): ALL PASS — construction, PPO contract,
+   distill-checkpoint load (remap → `False`, missing-critic warns), merged FT-init load (→ `False`,
+   critic warm-started), self round-trip (→ `True`), one real `PPO.update()` finite. Phase-7's own
+   smoke (`test_tcn_student.py`) re-run clean, no regression from the shared-file edit.
+3. **v2 distillation finished + GUI-verified** (was in flight when Phase 8 code was written):
+   `logs/rsl_rl/plen_student/2026-07-18_21-53-41/model_1799.pt`, 1800/1800 iters, curriculum-pin fix
+   worked (`mean_cmd_scale` ended **0.89**, matching the teacher exactly — v1 had drifted to 0.34).
+   **User GUI verdict: "it walks faster and less shake then student v1, but still slower then v13
+   teacher."** This is now the Phase 8 pre-FT A/B baseline — no need to re-run this GUI pass before
+   launching.
+4. **FT-init checkpoint built**: `make_student_ft_init.py --student model_1799.pt --teacher
+   model_8400.pt --std 0.2` → `logs/rsl_rl/plen_student_ft/00_init/model_0.pt` (actor from the v2
+   student, critic + critic-normalizer warm-started from the teacher, `std` reset to 0.2). CLI
+   verified end-to-end on synthetic checkpoints during CPU verification.
+5. **Isaac GPU smoke test PASSED** (`--num_envs 256 --max_iterations 5`, log
+   `~/isaac_logs/phase8_gpu_smoke.log`): obs groups resolved clean (`policy: ['student_history'],
+   critic: ['critic']`, no unclaimed-group error); **fresh-optimizer load proven structurally** — the
+   FT-init checkpoint has no `optimizer_state_dict` key, so a `True`/resume return would have
+   KeyError'd immediately, and it didn't (5 iters ran clean); value loss converged fast
+   27.0→13.2→3.9→3.0→2.96 (consistent with a warm, not random, critic); `std` held flat at 0.20;
+   curriculum adaptive and stable (0.889→0.865); episode length rising (20→35); no NaN/Inf anywhere.
+   Process exited clean, GPU freed.
+6. **None of this is committed** (worktree convention: user commits at milestones). Nothing has
+   touched `master`.
 
-**Secondary, weaker barrier (don't fix first, but be aware of it):** the policy's action space is
-`target = 0.25·action + default_pose` (`plen_issac_env.py:282`, `action_scale=0.25`). Even once the
-plant is fixed, sustaining the knee's ±0.88 rad swing needs `|action| ≈ 3.5` — far outside the
-explored region at the policy's current noise std (~0.4–0.5). No action clipping exists anywhere in
-the pipeline (checked `train.py`/`play.py` RSL-RL wrapper construction — `clip_actions` defaults to
-`None`). v7→v8→v9 all warm-started from the static-squat checkpoint (`model_24193`), which may also
-be a basin-lock independent of reachability. This is why Path A (below) is a bet, not a certainty,
-and Path B exists as a fallback that removes the barrier by construction.
+## Replay / checkpoint rules (CRITICAL — mode-bound semantics)
 
-## THE FIX — do this next, in order
+- **v10+ teacher checkpoints (runs `2026-07-16_23-18-37` and later): `residual_mode=True`.
+  Pre-v10: False. NEVER `--resume` across the flag.** Probe scripts force False internally —
+  correct, don't "fix" that.
+- **Distillation/FT student checkpoints are a DIFFERENT observation/action contract** — 3100-dim
+  flattened history in, 12-dim action out. Task IDs are distinct per stage:
+  `PLEN-Flat-Direct-v0` (teacher), `PLEN-Flat-Distill-v0` (distillation), `PLEN-Flat-StudentFT-v0`
+  (Phase 8 PPO fine-tune). Don't cross-`--resume` between them.
+- Key checkpoints:
 
-### 1. Plant fix (apply first, cheap, no training needed to validate)
-
-- **`assets/plen.py:62`**: `damping=0.05` → **`damping=0.017`**. Why 0.017: `0.18 / 10.5 = 0.01714`,
-  where 10.5 is `velocity_limit_sim` (`assets/plen.py:54`) — the MG90S datasheet's own no-load speed.
-  This makes the saturated torque-speed line `τ_net(q̇) = 0.18·(1 − q̇/10.5)` land EXACTLY on the
-  datasheet curve (stall 0.18 Nm at q̇=0, zero torque at the no-load speed). It is **more physically
-  faithful, not a hack** — the two independent limits (`effort_limit_sim`, `velocity_limit_sim`) stop
-  fighting each other and instead meet at the one physical point they should. New zero-load ceiling
-  ≈10.5 rad/s, ≈7.2 rad/s under load at the new DR worst case below — well above the 5.97 rad/s knee
-  demand. Also rewrite the stale "~3.6 rad/s" comment at lines 56–61 to reflect the new number and
-  reasoning.
-- **`plen_issac_env_cfg.py:87`**: `"damping_distribution_params": (0.5, 1.5)` →
-  **`(0.7, 1.3)`**. Why: at the old ×1.5 worst case, new Kd would be 0.0255 → zero-load ceiling 7.06
-  rad/s, but under a swing's ~0.02 Nm gravity load the loaded ceiling drops to ≈6.3 rad/s — only ~5%
-  margin over the 5.97 demand, before backlash catch-up transients (each direction reversal eats
-  0.0262 rad of deadband that must be re-earned at above-reference speed) eat into it further. `(0.7,
-  1.3)` gives worst-case Kd=0.0221 → ≈7.2 rad/s loaded, ~20% margin — safer. Lower bound 0.7 (Kd≈0.012)
-  keeps the damping ratio from getting too close to zero (see stability note below).
-- **Stability check (already done, don't re-derive)**: PhysX solves the implicit drive inside its
-  constraint solver, so Kp=20 with near-zero Kd at 1 kHz **cannot numerically diverge** — the risk is
-  *physical* underdamping (estimated ζ≈0.3 at Kd=0.017 vs ζ≈1.0 at the old 0.05, using the shin+foot's
-  ~2–4e-5 kg·m² distal inertia about the knee), i.e. possible standing jitter/ringing at ~100–150 Hz,
-  amplitude-bounded by the 0.18 Nm cap and the EMA+slew-filtered target — not divergence. **This is
-  exactly what Probe stand-test (below) checks.** If it jitters: mitigation ladder is Kd 0.017→0.022
-  (ceiling still 8.2 rad/s, comfortably above demand), then if still jittery, add a small joint
-  `friction` term (0.005–0.01 Nm) to `PLEN_LEG_ACTUATOR_CFG` — friction only shifts the terminal speed
-  formula to `(0.18−friction)/Kd`, barely changes the ceiling, and is physically real for geared
-  servos (don't reach for this unless the plain Kd bump doesn't resolve jitter).
-- **Note for the resume in Path A**: old checkpoints were trained with effective Kd sampled from
-  [0.025, 0.075] (old DR range around old nominal 0.05). The new nominal range [0.0119, 0.0221] is
-  entirely *below* the old floor — a resumed policy starts mildly out-of-distribution on damping and
-  will likely dip in performance for the first ~100–200 iterations before re-adapting. **Don't
-  interpret that dip as the fix failing.**
-
-### 2. Validate the plant fix with two cheap probes BEFORE any training (~10 minutes GPU time total)
-
-Write a new sibling script `scripts/rsl_rl/pd_track_probe.py`. Clone the scaffolding (AppLauncher /
-argparse / hydra boilerplate) from `scripts/rsl_rl/fk_foot_traj.py` — **do not modify fk_foot_traj.py
-itself**, it's the trusted geometry oracle and must stay untouched. Its `--loop` drive mechanism
-already does the hard part: it drives targets through the REAL actuator path via
-`env.step(ref/action_scale)` rather than teleporting joint state, so the same call pattern is exactly
-what this probe needs, just with logging instead of a GUI loop.
-
-**Probe B — fixed-base PD tracking (the decisive one):**
-- Env overrides before `gym.make`: `fix_root_link=True` (pins the base — pure actuator-vs-reference
-  test, no falling contamination, unlike the `ref_gait_probe.py` free-base probes — see
-  `open-loop-probe-falling-artifact` memory), spawn height 0.30 (clear of ground so leg swings aren't
-  ground-clamped), `rsi_probability=0` (deterministic start), `events.actuator_gains=None` (skip that
-  DR event entirely so damping is exactly the `--kd` you set — EventManager treats a `None` term as
-  disabled, same pattern used elsewhere in Isaac Lab play configs).
-- Runtime overrides: `env.unwrapped.cfg.imitation_term_err_threshold = 1e9` (never early-terminate on
-  reference deviation — irrelevant with a fixed base, but harmless to set), and **re-assert
-  `env.unwrapped._commands[:, 0] = 0.15` every step** (a fixed value, not a one-time set — command
-  resampling on mid-run resets could otherwise silently zero it and produce a false-negative reading).
-- A `--kd` CLI flag sets `robot_cfg.actuators["legs"].damping` directly before `gym.make`.
-- Drive the FULL-AMPLITUDE reference open-loop (`action = ref(phase) / action_scale`, same identity
-  `fk_foot_traj.py` uses) for 1 warm-up cycle + 3 measured cycles (1.58 s each → ~7 s sim per run).
-  Log per leg joint: `amp_ratio = p2p(realized_q) / p2p(ref)`, peak `|q̇|` (print the theoretical
-  ceiling `effort_limit/Kd` right next to it — the smoking-gun side-by-side), RMS tracking error,
-  peak-time phase lag in ms, and torque-saturation duty cycle (fraction of steps with
-  `|applied_torque| ≥ 0.175`, read from `robot.data.applied_torque[:, leg_dof_idx]` — already
-  populated for implicit actuators, the reward function already reads it at `plen_issac_env.py:429`
-  for reference).
-- **Run this at three settings and compare:**
-  1. `--kd 0.05` (current/control). **Expected: FAIL** — knee peak `|q̇|` pinned near 3.6 rad/s,
-     `amp_ratio` ≤ ~0.75. **If this control run instead PASSES (knee tracks fine at the OLD damping),
-     the whole root-cause theory is wrong. Stop. Do not apply the Kd fix or launch any training. Come
-     back and re-open the investigation** (the static-knee cause would then be pure exploration/basin-
-     lock, and the honest next move is Path B directly, not a plant fix).
-  2. `--kd 0.017` (proposed fix). **PASS threshold**: knee `amp_ratio ≥ 0.85`, knee peak `|q̇| ≥ 5.4`
-     rad/s (90% of the 5.97 demand), RMS err ≤ 0.1 rad, phase lag ≤ 40 ms; hip/ankle `amp_ratio ≥ 0.9`.
-  3. `--kd 0.0221` (new DR worst case). **PASS threshold**: knee `amp_ratio ≥ 0.80` (some degradation
-     acceptable at the DR extreme, but not collapse).
-
-**Probe A — zero-action stand (stability check, reuses the stage-1 method):**
-- `--stand` mode of the same script: free base (no `fix_root_link`), zero actions, 64 envs, DR **on**
-  (so it also sanity-checks the new damping DR range), run 10 s.
-- **PASS**: 64/64 envs alive ≥ 8 s — the same bar Kd=0.05 cleared when it was first validated
-  (`phase-status-plen.md`: "64/64 envs > 8 s" at Kd=0.05/0.1). Plus a short (~1–2 min) GUI eyeball for
-  visible limb ringing/jitter at the knee — the quantitative pass/fail catches gross failure, the eye
-  catches "technically standing but visibly buzzing."
-- **FAIL** → apply the mitigation ladder from the stability note above (Kd 0.022, then joint friction)
-  and re-run this probe. **Do not proceed to training on a failed stand probe.**
-
-**Protocol (user-specified, follow exactly):**
-1. Kill any leftover probe/GUI process and confirm GPU is free (`nvidia-smi`) before each probe run —
-   they don't auto-exit (see Ops gotchas below).
-2. Run all three Probe B configs + Probe A.
-3. **Report the actual numbers to the user and wait for an explicit go before launching any training
-   run** — this is the user's standing instruction for this specific handoff, on top of the usual
-   >15–20 min GPU sign-off rule.
-4. Gate to retrain: control (Kd 0.05) FAILS Probe B + nominal (Kd 0.017) PASSES + DR-worst PASSES +
-   Probe A PASSES → proceed to Path A. Any other outcome → stop and reconsider with the user.
-
-### 3. Path A — conservative resume (try this first; ~3 hours to a verdict, needs user go)
-
-**Recommendation, with honest odds (from the Plan agent's cost analysis):** try this before Path B.
-Every prior march-in-place run (v4–v9) was fighting a plant that could not physically execute the
-knee swing — RSI (`rsi_probability=0.7`) spawns 70% of episodes ON the moving reference with matching
-velocities, and pre-fix, *holding* that reference state was impossible (the target recedes at ~6 rad/s
-against a 3.6 rad/s ceiling), so abandoning the reference and marching was the only physically
-reachable strategy. Post-fix, tracking becomes physically possible, `rew_gait_imitation=8` pays ~2× the
-`rew_alive=4` baseline at good tracking, and the reference-deviation early termination
-(`imitation_term_err_threshold=3.0`) makes abandoning it costly. That's a genuinely different
-landscape, not a re-roll of the same dice — but the secondary reachability barrier (action-space
-scale) and possible basin-lock from warm-starting are real countervailing risks. Rough estimate:
-35–50% chance this alone resolves it. The expected-cost math still favors trying it first: ~1.2 h to
-a kill-gate vs. committing straight to Path B's 7 hours.
-
-- **Instrumentation (add before launching, cheap)**: a new `knee_abs_err` episode-sum scalar — mean
-  `|q − ref|` over just the two knee joint columns (`l_knee_l_shin`, `r_knee_r_shin` in
-  `LEG_JOINT_NAMES`), computed alongside the existing imitation block (`plen_issac_env.py:600`,
-  `imitation_err = torch.sum(torch.square(joint_pos_rel - ref), dim=1)`), added to the
-  `self._episode_sums` dict (populate near lines 110–121) so it appears in TensorBoard automatically
-  via the existing extras-logging loop (`_reset_idx`, ~lines 793–797). This turns "is the knee moving"
-  into an objective TensorBoard curve instead of a subjective GUI-only signal for the kill-gate.
-- **Launch**: resume from `logs/rsl_rl/plen_teacher/2026-07-13_14-09-13/model_15595_stdreset.pt` — the
-  **v4 std-reset checkpoint** (the march basin), **NOT** `model_24193`/`model_26250` (the v7/v9
-  static-squat basin — resuming from there risks being stuck in the same local optimum the whole
-  problem is about escaping). Same v9 reward config otherwise, unchanged PPO cfg. ~2600 iters ≈ 3
-  hours at 4.2 s/iter, 4096 envs.
-- **Kill-gate at +1000 iters (~70 min)**: check TensorBoard `Metrics/knee_abs_err` trending down AND
-  `Episode_Reward/gait_imitation` at least ~2× the v9 plateau value. If neither — kill the run, don't
-  burn the remaining 2 hours, move to Path B. Optional: a 5-minute GUI peek at the saved +1000
-  checkpoint (`save_interval=50` should have one nearby) if the scalars are ambiguous.
-- **Verdict at +2600 iters (~3 h)**: **GUI only** — `play.py`, TEMP-VIEW forward-command override
-  (pattern below), user's eye. Knee swings + forward travel → success, archive + milestone commit.
-  Knee swings but still no net travel → that's real progress and a *different* problem (now solvable
-  by the v1–v9 reward-shaping toolbox, since the plant is no longer the obstacle) — report and
-  reassess with the user rather than silently moving to Path B. Knee still static → Path B.
-
-### 4. Path B — residual action space (fallback only; ~7 hours from scratch, needs user go)
-
-Only pursue if Path A's kill-gate or final verdict fails. Removes the reachability barrier and any
-basin-lock **by construction**: the policy's zero-action output becomes "track the reference exactly,"
-so it only has to learn corrections/stabilization, not the whole swing from scratch.
-
-- **Mechanism**: `target = default_pose + amp_eff · ref(phase) + action_scale · action`, gated behind
-  a new `cfg.residual_mode` flag (default `False`, so this doesn't silently change Path A behavior).
-- **`plen_issac_env.py:277-285` (`_pre_physics_step`)**: move the gait-phase advance (currently lines
-  284–285) to run BEFORE the target computation, so the feedforward term samples the same phase value
-  the reward and termination checks will later score against (right now phase advances after the
-  target is computed — fine for the current pure-policy action space where target doesn't depend on
-  phase, but would be a one-step lag bug for the residual feedforward).
-- **Reference-sampling duplication**: the phase→reference interpolation currently appears sample-coded
-  three times (imitation reward `~line 600`, termination check `~line 667` — confirmed duplicate this
-  session, `imitation_err` computed twice with the same expression — and RSI reset `~line 747-756`).
-  Factor into one `_sample_ref(phase) -> Tensor` helper and call it from all four sites (three existing
-  + the new feedforward) — reduces the chance of a fourth copy drifting out of sync.
-- **Amplitude ramp for non-RSI resets**: without one, a fresh standing reset (30% of episodes, per
-  `rsi_probability=0.7`) would instantly command up to a ~0.9 rad knee jump under the residual term,
-  which the 10-step (0.1 s) termination grace (`plen_issac_env.py:668-670`-ish) won't tolerate. Add
-  `ref_amp_ramp_s` (new cfg field, suggest 1.0 s) and compute
-  `amp_eff = amp · clamp(episode_length_buf · step_dt / ref_amp_ramp_s, 0, 1)` for non-RSI envs (RSI
-  envs start already at the right phase/velocity, no ramp needed — track via a new `_rsi_started`
-  per-env bool buffer set in `_reset_idx`'s existing RSI branch).
-- **New cfg fields** (`plen_issac_env_cfg.py`, near the other `ref_*` knobs at lines 371–390):
-  `residual_mode: bool = True` (only True for the Path B run's actual config), `ref_amp_ramp_s: float
-  = 1.0`.
-- **What does NOT need to change**: RSI logic itself (zero residual action reproduces the RSI pose
-  exactly, so it stays self-consistent), the observation space (`_actions` at line 378 already reports
-  whatever the policy output was), `action_rate`/`action_smoothness` penalties (577–580), the
-  imitation reward and joint_positions reward (both already compare against `ref`, unaffected by how
-  the target was constructed).
-- **Must train from scratch** — `--resume` from any existing checkpoint is invalid, the action
-  semantics changed completely (old checkpoints interpret their own output as `0.25·action + default`;
-  under the new formula the same network weights would produce a completely different, likely
-  destabilizing, target). Budget ~6000 iterations ≈ 7 hours at 4.2 s/iter; consider gating a sign-off
-  at 3000 iters ≈ 3.5 h first — with tracking free, the remaining learning problem (stabilization) may
-  converge faster than a from-scratch full gait would.
-- **Gates**: +300 iters — sanity check (episode length climbing, imitation reward near its ceiling of
-  `~8·dt·exp(−2·lag²)` given good tracking); +1500 iters (~105 min) — `forward_progress` should exceed
-  v9's ~0.016 plateau AND episode length > ~800, else stop and investigate before spending the rest of
-  the budget; final verdict — GUI only, same TEMP-VIEW pattern.
-- **If residual + fixed plant STILL doesn't produce forward travel**: that's decisive — the remaining
-  suspect becomes the raw reference's own propulsion content (its measured full-amplitude open-loop
-  reading was only ~2.7 cm/s, see `open-loop-probe-falling-artifact` memory for why that number itself
-  is suspect) rather than anything about how the policy executes it. Worth knowing either way.
-- **Deployment note for whenever this reaches hardware**: `play.py`'s ONNX export
-  (`scripts/rsl_rl/play.py:170-173`) currently exports only the actor network. Under residual mode the
-  Raspberry Pi control loop needs to additionally implement `default + amp·ramp·ref(phase) +
-  action_scale·action` using the SAME phase clock the sin/cos gait-clock observation already requires
-  it to maintain — not new deployment complexity, just an existing requirement extended. Add a
-  `--dump_ref` option (to `play.py` or the probe script) that writes the `_gait_ref_table`, default
-  pose, `gait_cycle_time_s`, `action_scale`, `imitation_full_speed`, and `ref_amp_ramp_s` into one
-  `.npz` alongside the exported `policy.onnx` so the two artifacts can't drift apart.
-- **Stand-mode interplay (added 2026-07-16, after the stand-deadband machinery went into the env)**:
-  the residual feedforward needs NO extra gating for stand — `amp` is already 0 inside the deadband
-  and the phase clock is frozen, so `amp_eff · ref(phase)` vanishes and zero-action = hold default,
-  exactly right. Two obligations remain: (1) the `--dump_ref` `.npz` must additionally record
-  `stand_cmd_deadband_lin/ang` and the clock rule ("cmd inside deadband → freeze phase, publish
-  (0,0) as the sin/cos obs"), since the Pi controller must reproduce both; (2) commands are
-  per-episode constant today — if mid-episode command resampling is ever introduced, the
-  `ref_amp_ramp_s` ramp must also run on each stand↔walk transition (amplitude AND phase-rate),
-  not just on reset, or the feedforward would step discontinuously. The EMA+slew servo chain
-  (`ema_alpha=0.6` per 1 kHz substep, slew 10.47 rad/s, backlash 0.0262 rad) bounds any residual
-  target step to ≤0.0105 rad/substep regardless, and PhysX clamps torque at 0.18 Nm — hard spikes
-  are impossible by construction, but a ramp keeps the REWARD/termination side smooth too.
-
-## Risks / regressions to watch (whichever path)
-
-1. **Underdamped stand** at the lower Kd — gated by Probe A; mitigation ladder above.
-2. **Full knee swing with self-collisions OFF** (`assets/plen.py:106`, `enabled_self_collisions=False`
-   — legs can visually interpenetrate with zero force/sensor event; only the soft feet/knee/foot-knee
-   proximity-penalty rewards discourage it). Once the knee actually swings its full amplitude, watch
-   the GUI for leg crossing. Lever: `ref_sagittal_gain` 1.4→1.2 (FK-re-verify with `fk_foot_traj.py`
-   after any change — sign errors have bitten this project repeatedly), not re-enabling self-collisions
-   (known torso-hull collision-mesh artifact, see `assets/plen.py:100-105`).
-3. **Stance-knee torque saturation at touchdown**: weight acceptance through a flexed knee needs
-   roughly 0.1–0.2 Nm, which can occasionally hit the 0.18 Nm cap regardless of the damping fix — may
-   show as knee buckling right at footfall. This would be servo-faithful behavior (the real MG90S has
-   the same limit), not a new bug — the lever if it's a real problem is reference stance-knee flexion
-   angle, not the gains.
-4. **DR floor shift**: new damping DR range sits entirely below the old trained-on range — expect Path
-   A's resumed run to dip in the first ~100–200 iterations before re-adapting; don't kill-gate on that
-   dip alone (the +1000 iter gate should be well past it).
-5. **Old checkpoints are invalid on the new plant** — never GUI-judge a pre-fix `.pt` file after the
-   Kd change goes in; behavior will differ.
-6. **PYTHONPATH trap** (see below) — after editing `assets/plen.py`, verify any run actually picked up
-   the new damping via that run's `params/env.yaml`, not just that the file on disk was edited.
-7. **GPU hygiene** — probe and GUI processes hold ~4 GB and don't reliably auto-exit; `kill -9` them as
-   their own separate command (see Ops gotchas) before launching training, verify with `nvidia-smi`.
+| what | where |
+|---|---|
+| **teacher champion (v13)** | `logs/rsl_rl/plen_teacher/2026-07-17_21-28-46/model_8400.pt` |
+| **v2 distill student (GUI-verified pre-FT baseline)** | `logs/rsl_rl/plen_student/2026-07-18_21-53-41/model_1799.pt` |
+| v1 distill student (superseded, slower/shakier) | `logs/rsl_rl/plen_student/2026-07-18_00-13-35/model_8499.pt` |
+| **Phase 8 FT-init (ready to launch from)** | `logs/rsl_rl/plen_student_ft/00_init/model_0.pt` |
+| Phase 8 GPU smoke (throwaway, 5 iters only, NOT a real run) | `logs/rsl_rl/plen_student_ft/2026-07-19_02-25-01/` |
+| training logs | `~/isaac_logs/phase8_gpu_smoke.log`, `play_v2_distill_student.log`, `train_phase7_student.log`, `train_v13.log` |
 
 ## Environment activation (ALWAYS first)
 
@@ -332,87 +108,130 @@ export TMPDIR=~/pip_tmp OMNI_KIT_ACCEPT_EULA=Y LD_LIBRARY_PATH=~/isaac_compat_li
 export PYTHONPATH=/home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/stage1-reward-rebalance/source/PLEN_ISSAC
 cd /home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/stage1-reward-rebalance
 ```
-- **PYTHONPATH IS MANDATORY.** The editable `PLEN_ISSAC` install points at the MAIN checkout; without
-  this prepend you silently run stale main-checkout code (bit us on a v5 smoke test — no error, just
-  old rewards). Verify a run used worktree code via its `params/env.yaml` (e.g. check the damping value
-  directly, or any v6→v9 field like `ref_ankle_pushoff`).
-- `TMPDIR=~/pip_tmp` mandatory (`/tmp` tmpfs quota breaks Isaac). `~/isaac_compat_libs` = old-ABI libs.
-  NVIDIA driver 580. GUI needs `DISPLAY=:0`.
-- **TensorBoard** (keep alive at localhost:6006):
+- **PYTHONPATH IS MANDATORY** — editable install points at MAIN checkout; without the prepend you
+  silently run stale code. Verify via the run's `params/env.yaml` (check e.g. `residual_mode`).
+- `TMPDIR=~/pip_tmp` mandatory (`/tmp` tmpfs breaks Isaac). GUI needs `DISPLAY=:0`. Driver 580.
+- **TensorBoard** (scope to `logs/rsl_rl` to see all three experiments — teacher/student/student_ft):
   ```bash
-  setsid nohup tensorboard --logdir /home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/stage1-reward-rebalance/logs/rsl_rl/plen_teacher --port 6006 --bind_all > ~/isaac_logs/tensorboard.log 2>&1 < /dev/null & disown
+  curl -s -o /dev/null -w "%{http_code}\n" http://localhost:6006 --max-time 3   # check alive first
+  setsid nohup tensorboard --logdir /home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/stage1-reward-rebalance/logs/rsl_rl --port 6006 --bind_all > ~/isaac_logs/tensorboard.log 2>&1 < /dev/null & disown
   ```
 
-## Training / resume recipe
+## Training / resume / play recipes
 
 ```bash
+# Phase 8 launch (see #1 NEXT ACTION above for the full command + gates)
+
+# teacher train (resume): --max_iterations is ADDITIONAL, numbering continues
 python -u scripts/rsl_rl/train.py --task PLEN-Flat-Direct-v0 --headless --device cuda \
   --num_envs 4096 --max_iterations <N> --seed 0 \
   --resume --load_run <RUN_DIR_NAME> --checkpoint <model_XXXX.pt>
+
+# distillation train (teacher checkpoint via --load_run/--checkpoint, NOT --resume; 1024 envs, not
+# 2048 -- OOMs at 2048 on this GPU's 7.62 GiB)
+python -u scripts/rsl_rl/train.py --task PLEN-Flat-Distill-v0 --headless --device cuda \
+  --num_envs 1024 --max_iterations <N> --seed 0 \
+  --load_run <teacher_run_dir> --checkpoint <teacher_model_XXXX.pt>
+
+# play / GUI verdict (user judges by EYE; --checkpoint needs an ABSOLUTE or repo-relative FULL PATH
+# to the .pt file -- NOT --load_run/--checkpoint-by-name, passing --checkpoint at all bypasses that
+# resolution path entirely (bit us this session). --task must match the checkpoint's origin:
+# PLEN-Flat-Direct-v0 teacher / PLEN-Flat-Distill-v0 distill student / PLEN-Flat-StudentFT-v0 FT)
+DISPLAY=:0 python scripts/rsl_rl/play.py --task <task id above> \
+  --num_envs 4 --checkpoint logs/rsl_rl/<experiment>/<run>/model_XXXX.pt
+# --dump_ref flag writes deploy_ref.npz next to policy.onnx -- REQUIRED for deployment. Implemented
+# (now also records student_history_len/frame_dim for TCN policies), still never run for real
+# deployment prep (only exercised transiently during Phase 7 dev).
 ```
-- `--max_iterations` is ADDITIONAL on resume (continues numbering). ~4.2 s/iter at 4096 envs →
-  ~2600 iters ≈ 3 h (Path A), ~6000 iters ≈ 7 h (Path B, omit `--resume`/`--load_run`/`--checkpoint`
-  for the from-scratch launch). Launch detached: `setsid nohup … > LOG 2>&1 < /dev/null & disown`.
-
-## Where everything lives / key checkpoints
-
-| What | Where |
-|---|---|
-| Active code | worktree `.../.claude/worktrees/stage1-reward-rebalance`, branch `worktree-stage1-reward-rebalance` |
-| Main checkout | `/home/dynamix/ws/PLEN_ISAAC`, `master` (ff-merged at milestones; USER pushes manually) |
-| Env (rewards, obs, imitation, `_build_gait_ref_table`, `_pre_physics_step`/`_apply_action`) | `source/PLEN_ISSAC/PLEN_ISSAC/tasks/direct/plen_issac/plen_issac_env.py` |
-| Env cfg (all weights/ranges/DR, ref knobs, `action_scale`) | `.../plen_issac_env_cfg.py` |
-| **Robot cfg — THE FIX GOES HERE** (Kp=20, `damping` line 62, `effort_limit_sim`/`velocity_limit_sim` lines 53-54, self-collisions OFF) | `.../assets/plen.py` |
-| PPO cfg (`entropy_coef=0.001`) | `.../agents/rsl_rl_ppo_cfg.py` |
-| FK geometry oracle (trusted, DO NOT MODIFY — clone as scaffold for the new probe) | `scripts/rsl_rl/fk_foot_traj.py` |
-| **NEW this session's spec, not yet written** | `scripts/rsl_rl/pd_track_probe.py` |
-| Durable stage archives | `/home/dynamix/ws/PLEN_ISAAC/logs/stages/` (MAIN checkout: `stage1_balance_v5_full_push`, `stage2_walking_v1`) |
-| **Path A resume source (march basin — use this)** | `logs/rsl_rl/plen_teacher/2026-07-13_14-09-13/model_15595_stdreset.pt` |
-| v9 partial (knee still static, pre-fix — do NOT resume from this) | `logs/rsl_rl/plen_teacher/2026-07-15_13-44-46/model_26250.pt` |
-| v7 (best pre-fix telemetry, ankle works, knee static — do NOT resume from this) | `logs/rsl_rl/plen_teacher/2026-07-15_09-13-31/model_24193.pt` |
-| stage-2 foot-lift v1 | archived `logs/stages/stage2_walking_v1/` (`model_6498`) |
-
-## Key facts about the robot & reference
-
-- **Reference has:** hip PITCH ±38.5°, knee PITCH ±60.5°, ankle PITCH ±29°, hip ROLL ±15° — but **hip
-  YAW exactly 0** in the raw keyframes (v8 added a synthetic yaw term). Measured from
-  `motions/46_Walk_Forward.json` loop frames 2–7.
-- **Knee peak angular speed demand (this session's finding): 4.89–5.97 rad/s** — see root-cause table
-  above. This is the number that matters for the plant fix.
-- **Self-collisions are OFF** (`enabled_self_collisions=False`): legs pass through each other with no
-  force/sensor event; the robot CANNOT feel leg contact. Only soft distance-penalty reward terms
-  (feet/knee/foot-knee, 2–4 cm margins) discourage overlap. Becomes more relevant once the knee
-  actually swings its full range (risk #2 above).
-- 0.36 kg PLEN2, 12 leg DOF, 6 arm joints locked, MG90S servos (**0.18 Nm effort cap, 10.5 rad/s
-  no-load speed — both now used together correctly by the fix**), 100 Hz policy / 1 kHz physics.
-  Teacher-student per Katayama et al. 2504.00614; deploy target Raspberry Pi 5. Phases 5b/10/11
-  blocked on physical hardware.
+- **TEMP-VIEW pattern for forward-cmd viewing** (REVERT after): `command_lin_vel_x_range=(0.04,0.05)`,
+  y/ang 0, `cmd_curriculum_init=1.0`; tag edits `# TEMP-VIEW`, grep to confirm reverted.
+- Std-surgery pattern (proven v5/v12): load checkpoint, set `model_state_dict['std']` to target,
+  save as `model_XXXX_stdreset.pt`, resume from that. Obs-normalizer stats untouched. (Phase 8's
+  FT-init checkpoint already does this via `make_student_ft_init.py --std`, no manual surgery
+  needed for that path.)
 
 ## User habits & etiquette (standing rules)
 
-- **After every run: show the final model in the GUI** (`play.py`, `DISPLAY=:0`, `--num_envs 16`). The
-  user judges by EYE and reports plainly — **the GUI is the verdict, NOT the scalars.** Never over-claim
-  from a metric (`forward_progress` went positive in v6–v9 yet every one still marched).
-- **This handoff's specific protocol: report probe numbers to the user and get an explicit go BEFORE
-  launching any training run**, on top of the standing >15–20 min sign-off rule.
-- **TEMP-VIEW pattern for forward-cmd viewing** (REVERT after): set `command_lin_vel_x_range=(0.04,0.05)`,
-  `command_lin_vel_y_range=(0.0,0.0)`, `command_ang_vel_z_range=(0.0,0.0)`, `cmd_curriculum_init=1.0`;
-  `play.py` needs an ABSOLUTE checkpoint path. Tag edits `# TEMP-VIEW` and grep to confirm reverted.
-- **Close GUI/probe BEFORE training** — they hold ~4 GB and OOM a 4096-env run. `pkill -9 -f play.py` /
-  `-f "fk_foot_traj.py"` / `-f pd_track_probe.py` as its OWN command; verify with `nvidia-smi`.
-- **Commit only at big-progress milestones.** User curates history and **pushes manually — NEVER push.**
-- **Get user sign-off before any GPU run >15–20 min.**
-- Findings → `NOTES_INSTALL.md`, roadmap → `PLAN.md`, handoff → `HANDOFF.md` (this file).
+- **After every run: show final model in GUI** (`play.py`, `DISPLAY=:0`). **GUI is the verdict, NOT
+  scalars** (v6-v9 had positive forward_progress and still marched; Phase 7's converged losses
+  didn't predict the speed gap either).
+- **Get user sign-off before any GPU run >15-20 min.** Report numbers, wait for explicit go — a
+  smoke test alone does not imply approval for the full run; ask again.
+- **Commit only at big-progress milestones.** User curates history, **pushes manually — NEVER push.**
+- Close GUI/probe procs BEFORE training — they hold ~4 GB, don't auto-exit, OOM a run.
+  `pkill -9 -f play.py` etc. as its OWN command; verify `nvidia-smi`.
+- User likes to GUI-compare checkpoints back-to-back before deciding (kill one, launch the next,
+  wait for verdict) rather than trusting scalars alone — expect this pattern to repeat.
+- Findings → `NOTES_INSTALL.md`; roadmap → `PLAN.md`; handoff → this file; memory → auto-memory dir.
 
 ## Ops gotchas (each has bitten us)
 
-- **Compound-command trap**: `pkill …;` aborts the rest of a Bash call on nonzero exit. Run kill/launch
-  as SEPARATE commands; tolerate pkill exit 1.
-- `pgrep -af foo` matches its own bash/grep wrapper — filter `| grep -v "eval '" | grep -v pgrep`.
-- Isaac GUI/probe procs DON'T auto-exit reliably; `simulation_app.close()` can linger — `kill -9`.
-- RSL-RL resume writes a NEW timestamped run dir and CONTINUES iteration numbering.
-- Foreground `sleep` is blocked by the harness — use `timeout`-bounded until-loops / background jobs.
-- `gym env.step` returns a 5-tuple (`_, _, terminated, truncated, _`).
-- **Open-loop free-base velocity probes (`ref_gait_probe.py`) are contaminated by falling** — do not
-  use them to judge propulsion direction; see `open-loop-probe-falling-artifact` memory. The new
-  `pd_track_probe.py` avoids this entirely by using `fix_root_link` (no falling possible).
+- **Compound-command trap**: `pkill …;` aborts the rest of the Bash call on nonzero exit — run
+  kill/launch as SEPARATE commands.
+- `pgrep -af foo` matches its own wrapper — filter `| grep -v "eval '" | grep -v pgrep`.
+- RSL-RL resume writes a NEW timestamped run dir, CONTINUES iteration numbering.
+- Foreground `sleep` blocked by harness — use `timeout`-bounded until-loops / background jobs.
+- `gym env.step` returns a 5-tuple.
+- **2048 envs OOMs the distillation/FT tasks on this GPU (7.62 GiB) — use 1024.** PPO teacher runs
+  are fine at 4096 (much smaller per-env observation; no 3100-dim history storage).
+- **`play.py --checkpoint <name>` alone does NOT search `--load_run`** — it calls
+  `retrieve_file_path()` on whatever string you pass, so it must be a real (repo-relative or
+  absolute) path to the `.pt` file, not just a filename. Bit us launching the v2 distill GUI check
+  this session.
+- **`OnPolicyRunner.load()` unconditionally reads `loaded_dict["infos"]`** — any hand-built
+  checkpoint (like an FT-init merge) MUST include an `"infos"` key (`None` is fine) or `load()`
+  KeyErrors. `make_student_ft_init.py` already does this.
+- **TorchScript export of custom nn.Module attributes**: avoid `Optional[Tensor]`/`X | None`
+  annotations under `from __future__ import annotations` in anything that gets `torch.jit.script`'d
+  — use an always-real-Tensor sentinel instead, or `@torch.jit.unused` the method (root-caused in
+  Phase 7, the fix pattern is now baked into `TCNStudentNet`, no need to redo it).
+- **Stock ONNX exporter assumes `nn.Sequential` actors** — any future non-MLP student/actor
+  architecture needs the same `_export_tcn_policy_as_onnx`-style workaround in `play.py` (already
+  generalized for Phase 8's FT actor, dispatches on any net with `.history_len`).
+- **Open-loop free-base velocity probes are falling-contaminated** — never judge propulsion
+  direction from them (`open-loop-probe-falling-artifact` memory). Fixed-base probes
+  (`fk_foot_traj.py` geometry, `pd_track_probe.py` tracking) are the trustworthy oracles.
+- Stand-mode deadband (`stand_cmd_deadband_lin/ang` 0.005/0.05): cmd inside deadband → frozen
+  phase, clock obs (0,0), both-stance targets. Deploy rule: Pi must reproduce this.
+- **Standalone `import PLEN_ISSAC.tasks...` (or any isaaclab import) cannot run without the Sim app
+  launched** — the chain hits `from pxr import Usd`, which only resolves once Isaac Sim's app is up.
+  Don't try to sanity-import task/cfg modules from a bare python REPL outside `hydra_task_config`;
+  use `py_compile` for syntax checks and the real Isaac smoke test for import/registration checks.
+
+## Teacher consolidation record (for context — champion already decided, don't re-litigate)
+
+| | v11 | v12 | v13 (champion) |
+|---|---|---|---|
+| run dir | `2026-07-17_09-24-22` | `2026-07-17_12-08-52` | `2026-07-17_21-28-46` |
+| entropy_coef | 0.001 | 0.003 | **0.002** |
+| peak checkpoint | `model_6500`, ep 1354, fwd 0.190, cmd 0.87 | `model_7000`, ep ~1390, fwd 0.27, std 0.31, cmd 0.81 | `model_8400`, std flat 0.28-0.30 |
+| GUI verdict | "looks great, walks stable" (slow, low leg lift) | "faster, more standard pose, but joints shake" | **"win both" — faster + less shake than either** |
+
+`entropy_coef` 0.002 is the validated anti-jitter fix (v12's 0.003 let `noise_std` re-inflate
+0.35→0.52; v13 held it flat and jitter measurably dropped). Reused as-is in Phase 8's `StudentFTPPOCfg`.
+
+## Phase 7 distillation record (for context — pipeline validated, don't re-litigate)
+
+Three real bugs were found+fixed getting a student walking in the GUI: (1) `train.py`'s teacher
+checkpoint-path resolver assumed `agent_cfg.experiment_name`, 404'd on distillation's
+`plen_student` dir instead of the teacher's `plen_teacher` dir — fixed with a
+`"Distillation" in algorithm.class_name` substring check. (2) `TCNStudentNet._last_belief` as
+`Optional[Tensor]` broke `torch.jit.script` under `from __future__ import annotations` — fixed to
+an always-real-Tensor sentinel (see Ops gotchas above). (3) Stock ONNX exporter assumed
+`nn.Sequential` — fixed with a custom exporter keyed on `.history_len`/`.frame_dim` (also see Ops
+gotchas). v1 distillation (`model_8499`) walked but underperformed the teacher (GUI: "like v11, not
+v13") — root cause was `Curriculum/mean_cmd_scale` drifting to 0.34 during BC training instead of
+staying near the teacher's 0.89. **v2 fixed this** (`cmd_curriculum_frozen=True,
+cmd_curriculum_init=0.89` in `PlenIssacDistillEnvCfg`) and reached `mean_cmd_scale=0.89` exactly —
+GUI-verified faster and smoother than v1, though still slower than the teacher (see #1 NEXT ACTION
+above — this residual gap is exactly what Phase 8's PPO fine-tune targets).
+
+## Robot facts (quick reference)
+
+0.36 kg PLEN2, 12 leg DOF (hip yaw/ROLL, knee ×2, ankle pitch/ROLL — rolls EXIST), 6 arm joints
+locked, MG90S servos (0.18 Nm cap, 10.5 rad/s no-load; Kp=20, Kd=0.05, DR (0.5,1.5) — plant is
+CORRECT, the 2026-07-16 plant-limit theory was refuted by `pd_track_probe.py`), 100 Hz policy /
+1 kHz physics, self-collisions OFF (only soft proximity penalties keep legs apart). Reference gait:
+`motions/46_Walk_Forward.json`, 1.58 s cycle, sagittal gain 1.4 + ankle push-off 0.15 + hip yaw
+0.15. Teacher-student per Katayama et al. 2504.00614; deploy target Raspberry Pi 5. Phases 5b/10/11
+blocked on physical hardware.

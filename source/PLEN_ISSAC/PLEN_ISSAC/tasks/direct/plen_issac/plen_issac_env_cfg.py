@@ -61,7 +61,14 @@ class EventCfg:
             # some episodes unbalanceable. +0.05 kg (~14%) is the comparable relative perturbation.
             # Stage-2 attempts 1-3 ramped this to 0.1; rolled back to the stage-1-proven 0.05
             # (balance must consolidate first; ramp DR only after walking works).
-            "mass_distribution_params": (0.0, 0.05),
+            # v11 (2026-07-17) ramped this to 0.1 together with COM+push and the run regressed
+            # (exploration-dead policy, see NOTES v11 section). v12: back to 0.05 -- DR ramps ONE
+            # AXIS AT A TIME now, push first; mass's turn comes after push consolidates. 0.1 stays
+            # the Table-IV-equivalent ceiling (~28% of the 0.36 kg robot vs the paper's ~13%).
+            # v14 (2026-07-17 night): push axis held stable through v12+v13 (entropy_coef=0.002 fix
+            # verified -- std stayed flat 0.28-0.30 across 1000+ iters, no v12-style overshoot) --
+            # mass's turn now, 0.05 -> 0.1. COM stays at 0.01 (last axis, most spawn-lethal).
+            "mass_distribution_params": (0.0, 0.1),
             "operation": "add",
         },
     )
@@ -74,7 +81,10 @@ class EventCfg:
             # Stage-1: scaled down from the paper's (+-0.05) like mass/push were in 18729d9 (this
             # term was missed then): +-5 cm of torso-COM shift on a 0.16 m robot makes many
             # episodes unbalanceable from spawn. Ramp back up for stage-2 robustness.
-            "com_range": {"x": (-0.01, 0.01), "y": (-0.01, 0.01), "z": (-0.01, 0.01)},  # rolled back to stage-1-proven 0.01 (see mass note)
+            # v11 (2026-07-17) ramped to 0.02 together with mass+push and regressed; v12 rolls back
+            # to 0.01 (one-DR-axis-at-a-time, push first -- COM's turn last, it was the axis stage-1
+            # found most spawn-lethal).
+            "com_range": {"x": (-0.01, 0.01), "y": (-0.01, 0.01), "z": (-0.01, 0.01)},
         },
     )
 
@@ -105,8 +115,12 @@ class EventCfg:
             # toward stage 2 (user-requested 2026-07-11).
             # gait-acquisition setting (2026-07-12): 0.3 N -> 0.1 N -- a mid-swing shove is
             # disproportionately fatal and inflates the swing-risk premium; ramp back after walking.
-            "force_range": (-0.1, 0.1),
-            "torque_range": (-0.004, 0.004),
+            # v11 (2026-07-17): walking works (v10) -- ramp back 0.1 -> 0.2 N, torque 0.004 -> 0.008
+            # (2/3 of the pre-scale-correction 0.3/0.01; go full only after v11 holds ep_len).
+            # v12: push is THE one DR axis kept ramped (one-axis-at-a-time policy after v11's
+            # all-three-at-once regression); mass/COM rolled back to v10 levels.
+            "force_range": (-0.2, 0.2),
+            "torque_range": (-0.008, 0.008),
         },
     )
 
@@ -132,6 +146,11 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # see Phase 2 plan note: keeps the "cheap sensors only" cost thesis and this machine's VRAM
     # budget; foot-IMU vibration history via the Phase 7 TCN substitutes for terrain perception).
     state_space = 114  # critic = proprio (now 62) + 52 privileged
+    # Phase 7 distillation: length (policy steps) of the rolling proprio-history window emitted as
+    # the extra "student_history" obs key (flattened H*62, newest last; zeros after reset). 0 = off
+    # (no buffer, no key -- every PPO run). Distillation runs set 50 (0.5 s @ 100 Hz) via the
+    # rsl_rl_distill env-cfg entry point; must equal the agent cfg's policy.history_len.
+    student_history_len = 0
 
     # simulation
     sim: SimulationCfg = SimulationCfg(dt=1 / 1000, render_interval=decimation)
@@ -223,12 +242,21 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # per-env scale that starts at `init`, grows by `up` each episode the env survives to timeout,
     # shrinks by `down` each episode it falls, clamped to [min, 1.0]. Mean scale is logged as
     # Curriculum/mean_cmd_scale -- stage-2 is "done" when it approaches 1.0 with high ep_len.
-    cmd_curriculum_init = 0.5  # 0.1 -> 0.5 (2026-07-13): resume so
+    cmd_curriculum_init = 0.75  # 0.1 -> 0.5 (2026-07-13): resume so
     # start mid-range to give the new rew_forward_progress real forward commands from iter 0 instead
     # of waiting for the curriculum to re-climb from 0.1.
+    # 0.5 -> 0.75 (2026-07-17, v11): v10's equilibrium was ~0.76 -- resume AT the earned level so
+    # the run spends its budget consolidating toward 1.0 under the ramped DR, not re-climbing.
     cmd_curriculum_up = 1.25
     cmd_curriculum_down = 0.9
     cmd_curriculum_min = 0.05
+    # 2026-07-18 (Phase 7 v2 distill fix): PPO leaves this False (curriculum adapts as usual).
+    # Distillation found its OWN, much lower equilibrium (0.34 vs the teacher's 0.89) -- the
+    # student's tiny per-step action error compounds into more falls than the teacher at any given
+    # speed, and the adaptive curriculum "rescues" training by shrinking commands into an easy
+    # regime instead of forcing the student to practice the actual deployment-speed distribution.
+    # Freezing cmd_scale at the teacher's earned level for distillation removes that escape hatch.
+    cmd_curriculum_frozen = False
     command_lin_vel_y_range = (-0.02, 0.02)
     command_ang_vel_z_range = (-0.5, 0.5)
     # STAND mode deadband (2026-07-16): an env whose |cmd| is inside BOTH deadbands on all three
@@ -446,3 +474,28 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # +0.05/step alive bonus: longer survival scored WORSE). 0.01 m confines the penalty to within
     # ~2-3 cm of an actual violation, where its gradient is meaningful.
     proximity_decay_len = 0.01
+
+
+@configclass
+class PlenIssacDistillEnvCfg(PlenIssacEnvCfg):
+    """Phase 7 distillation env: identical physics/rewards/DR, plus the rolling proprio-history
+    window the TCN student consumes (extra "student_history" obs key; teacher/critic obs
+    unchanged). Registered under PLEN-Flat-Distill-v0 so PPO tasks keep zero history cost."""
+
+    student_history_len = 50  # 0.5 s @ 100 Hz; must equal TCNStudentTeacherCfg.history_len
+
+    # v2 distill fix (2026-07-18): pin commands at the teacher's earned equilibrium (v13 model_8400
+    # settled ~0.89) and disable the adaptive curriculum entirely, instead of inheriting init=0.75
+    # + letting it drift -- see cmd_curriculum_frozen's comment in the base cfg above.
+    cmd_curriculum_init = 0.89
+    cmd_curriculum_frozen = True
+
+
+@configclass
+class PlenIssacStudentFTEnvCfg(PlenIssacDistillEnvCfg):
+    """Phase 8 PPO fine-tune env: identical to the distill env (history obs on, cmd_curriculum_init
+    0.89 inherited) except the command curriculum is ADAPTIVE again -- PPO self-paces the walking
+    speed like the teacher did, rather than staying frozen at the distillation snapshot. Registered
+    under PLEN-Flat-StudentFT-v0."""
+
+    cmd_curriculum_frozen = False

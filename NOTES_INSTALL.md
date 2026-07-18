@@ -541,3 +541,84 @@ reproduce feedforward + clock + deadband; `--dump_ref` bundling still to impleme
 rough edges for the next stage: cmd curriculum sits at ~0.76 (not 1.0), late-run ep_len ~780
 (falls at the equilibrium), DR still at gait-acquisition (reduced) levels — ramp toward Table IV
 before calling the teacher policy done.
+
+## v11 consolidation attempt: all-axes DR ramp + curriculum 0.75 REGRESSED (2026-07-17)
+
+Recipe: resume v10 `model_5999`, run `2026-07-17_09-24-22`, +4000 iters budget. Changes (all in
+`plen_issac_env_cfg.py`, kept on disk): `cmd_curriculum_init` 0.5->0.75, mass DR (0,0.05)->(0,0.1),
+COM +-0.01->+-0.02, push 0.1N/0.004->0.2N/0.008 (friction + actuator-gain DR untouched).
+
+Shape of failure (per-100-iter log means):
+- 6100-6500: BEST numbers of the project — ep_len 1330-1430 (v10 late ~780), forward_progress
+  0.19 (v10 peak 0.12), cmd_scale climbed 0.75->0.90. The DR bump alone did NOT hurt.
+- 6500-8000: monotonic decline, 15 consecutive windows — ep_len 1354->286, fwd 0.19->0.022,
+  cmd_scale 0.90->0.59. Killed at ~8000 per the stop-and-investigate gate (HANDOFF's own rule).
+
+Key discriminator: cmd_scale was FALLING (curriculum making the task easier) while ep_len kept
+falling too — so the decline is policy self-degradation, not command difficulty. Diagnosis:
+exploration arrived DEAD from v10's 6000-iter anneal (noise_std pinned 0.10-0.11 the entire run,
+entropy_coef 0.001 can't reinflate it); under 2x-harder pushes the fall-heavy rollouts drove PPO
+updates that degraded the gait globally, with no noise capacity to discover corrections. Value
+loss rose 0.5->1.8 across the decline (return distribution shifting under it). Same optimizer
+pathology family as v4's OPTIMIZER LOCK, opposite sign (there: std blown up + LR pinned; here:
+std collapsed).
+
+Salvage: **`model_6500.pt` beats v10 final on every scalar** (ep_len 1354 vs ~780, fwd 0.1897 vs
+0.12 peak, cmd_scale 0.87 vs 0.76 — under HARDER DR). GUI verdict pending (launched, user's eye).
+v12 lever menu: (a) resume 6500 with checkpoint noise-std surgery back to 0.3-0.4 (the proven v5
+`_stdreset` trick) and/or entropy_coef 0.001->0.003; (b) ramp ONE DR axis at a time, push first;
+(c) slow the curriculum (`cmd_curriculum_up` 1.25->1.1). Lesson pre-registered for Phase 6 stage-3
+and Phase 8: NEVER resume a long-annealed checkpoint into a harder distribution without
+re-inflating exploration first.
+
+Also this session: `--dump_ref` implemented in `scripts/rsl_rl/play.py` (HANDOFF §4 spec):
+writes `exported/deploy_ref.npz` (ref_table 160x12 UNSCALED offsets, leg joint name order,
+default pose, policy_dt, gait_cycle_time_s, action_scale, imitation_full_speed, ref_amp_ramp_s,
+ema_alpha, stand deadbands, target/clock/EMA rule strings) next to policy.onnx. py_compile OK;
+first real run should use whichever checkpoint wins the v11/v12 verdict.
+
+## Phase 7 v2 distillation + Phase 8 PPO fine-tune: coded, smoke-verified, ready to launch (2026-07-19)
+
+Full design/recon in `PHASE8_DESIGN.md`; this section records the concrete verification evidence,
+in this file's usual "what was actually run and what it proved" style.
+
+**v2 distillation fix worked exactly as designed.** v1's `Curriculum/mean_cmd_scale` had drifted to
+0.34 during BC training (env cfg's adaptive curriculum walking itself down under an undertrained
+student's early failures, self-consistent but skewing the training distribution toward low-speed
+behavior). Fix: `PlenIssacDistillEnvCfg` gained `cmd_curriculum_frozen=True,
+cmd_curriculum_init=0.89` — pin the command distribution at the teacher's own equilibrium instead
+of letting DAgger-style BC (which doesn't need PPO-style curriculum self-pacing) drift it. Result:
+`model_1799.pt` (run `2026-07-18_21-53-41`) ended at `mean_cmd_scale=0.89` exactly, behavior loss
+0.0057, reconstruction loss 0.083 — both converged cleanly, matching v1's convergence shape but at
+the correct command distribution. GUI verdict (user): "it walks faster and less shake then student
+v1, but still slower then v13 teacher" — confirms the curriculum was the mechanism (student now
+trained at teacher-speed commands, gait quality improved), but a genuine capacity/training-budget
+gap to the teacher remains, which is exactly what Phase 8 targets.
+
+**Phase 8 GPU smoke test** (`--task PLEN-Flat-StudentFT-v0 --num_envs 256 --max_iterations 5
+--resume --load_run 00_init --checkpoint model_0.pt`, log `~/isaac_logs/phase8_gpu_smoke.log`):
+- `Resolved observation sets: policy: ['student_history'], critic: ['critic']` — clean, no
+  unclaimed-group error (Phase 7's analogous risk did not recur).
+- **The "not a resume" load path was proven structurally, not just by inference**: the FT-init
+  checkpoint (`make_student_ft_init.py`'s output) intentionally omits `optimizer_state_dict`. Had
+  `TCNActorCritic.load_state_dict` mistakenly returned `True` (resume), `OnPolicyRunner.load()`
+  would immediately `KeyError` trying to read that missing key. It didn't — 5 iterations ran clean
+  — which is airtight proof the `False`/fresh-optimizer branch fired, not just a log-message check.
+- Mean value_function loss fell 27.0 -> 13.2 -> 3.9 -> 3.0 -> 2.96 over 5 iterations — fast,
+  monotonic convergence consistent with a warm-started critic (a randomly-initialized critic
+  starting from the same rollout distribution would not converge this fast in 5 iterations; no
+  direct random-critic control was run, but the shape matches the design hypothesis).
+- `Mean action noise std` held flat at 0.20 (the merged-checkpoint reset value) across all 5
+  iterations; `Curriculum/mean_cmd_scale` adaptive and stable (0.889 -> 0.865, small early
+  movement, no runaway); episode length rising 20 -> 35; no NaN/Inf in any logged scalar.
+- Process exited clean (`Training time: 13.3 seconds`), GPU fully freed afterward.
+
+**Also fixed this pass**: `play.py --checkpoint <name>` bypasses `--load_run` entirely (calls
+`retrieve_file_path()` directly on the string) — passing a bare filename 404s; must be a real
+repo-relative or absolute path to the `.pt` file. Bit us launching the v2 distill GUI verdict
+above; documented in `HANDOFF.md` Ops gotchas so it doesn't recur.
+
+**Status: FT-init checkpoint built (`logs/rsl_rl/plen_student_ft/00_init/model_0.pt`, critic
+warm-started from teacher `model_8400`, actor from `model_1799`, std reset to 0.2), GPU-smoke
+verified, blocked ONLY on user sign-off for the real 1024-env/1500-iter run.** Exact launch command
++ gates: `HANDOFF.md` §"#1 NEXT ACTION".

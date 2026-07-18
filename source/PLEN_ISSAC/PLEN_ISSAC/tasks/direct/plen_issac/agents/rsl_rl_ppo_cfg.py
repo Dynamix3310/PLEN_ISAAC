@@ -64,12 +64,21 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
         clip_param=0.2,
-        entropy_coef=0.001,  # 0.005 -> 0.001 (2026-07-13, v5): with the reward landscape flat
+        entropy_coef=0.002,  # 0.005 -> 0.001 (2026-07-13, v5): with the reward landscape flat
         # around the in-place-march optimum, 0.005 pumped noise_std to 1.33 by v4's end; the huge
         # std kept per-update KL above target, so the adaptive schedule pinned the LR at its 1e-5
         # floor -- a self-locking "high noise, no learning" state. 0.001 keeps a little pressure
         # without re-inflating (std itself is reset to 0.5 in the resume checkpoint).
         # (History: run-1's std blow-up to 2.22 was the broken 1.5kg mass model, since fixed.)
+        # 0.001 -> 0.003 (2026-07-17, v12): the opposite failure appeared -- v10's 6000-iter anneal
+        # left std pinned at 0.10, and v11's DR bump then degraded monotonically with no exploration
+        # to find corrections. 0.003 must hold the surgically-reset std (0.35) from re-collapsing;
+        # watch it does NOT climb past ~0.5 (v4's lock started there).
+        # 0.003 -> 0.002 (2026-07-17, v13): 0.003 overshot -- std re-inflated 0.35->0.52 by +8000
+        # iters, likely cause of v12 peak model_7000's visible joint jitter (user GUI report: "walks
+        # faster, pose more standard, joints shake more" vs v11 model_6500 "stable but slow"). model_7000
+        # itself sits at std 0.31 (already in-band), so resume WITHOUT std surgery this time -- just
+        # cap the growth. Kill-gate: if std crosses ~0.4, stop before it repeats the overshoot.
         num_learning_epochs=5,
         num_mini_batches=4,
         learning_rate=1.0e-3,

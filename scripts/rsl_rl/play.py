@@ -34,6 +34,13 @@ parser.add_argument(
     help="Use the pre-trained checkpoint from Nucleus.",
 )
 parser.add_argument("--real-time", action="store_true", default=False, help="Run in real-time, if possible.")
+parser.add_argument(
+    "--dump_ref",
+    action="store_true",
+    default=False,
+    help="Write the residual-mode deployment bundle (gait reference table + control constants) as "
+    "deploy_ref.npz next to the exported policy.onnx, then exit without entering the play loop.",
+)
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
@@ -54,6 +61,7 @@ simulation_app = app_launcher.app
 """Rest everything follows."""
 
 import gymnasium as gym
+import numpy as np
 import os
 import time
 import torch
@@ -78,6 +86,47 @@ from isaaclab_tasks.utils import get_checkpoint_path
 from isaaclab_tasks.utils.hydra import hydra_task_config
 
 import PLEN_ISSAC.tasks  # noqa: F401
+
+
+def _export_tcn_policy_as_onnx(net, normalizer, path, filename="policy.onnx", verbose=False):
+    """ONNX export for a TCN policy net -- the distillation student (`policy.student`) OR the PPO
+    fine-tune actor (`policy.actor`); both are the same `TCNStudentNet`.
+
+    Stock `export_policy_as_onnx` (isaaclab_rl/rsl_rl/exporter.py) builds its dummy trace input via
+    `self.actor[0].in_features`, assuming the actor is a plain `nn.Sequential` MLP -- our
+    `TCNStudentNet` (encoder/head/recon submodules) isn't indexable that way and raises
+    `TypeError: 'TCNStudentNet' object is not subscriptable`. That exporter lives outside this repo
+    (IsaacLab_ref, not ours to patch), so build the dummy input from the net's own
+    `history_len`/`frame_dim` instead -- otherwise identical to the stock non-recurrent ONNX path.
+    """
+    import copy
+
+    os.makedirs(path, exist_ok=True)
+    student = copy.deepcopy(net).cpu().eval()
+    norm = copy.deepcopy(normalizer).cpu().eval() if normalizer is not None else torch.nn.Identity()
+
+    class _Wrapper(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.actor = student
+            self.normalizer = norm
+
+        def forward(self, x):
+            return self.actor(self.normalizer(x))
+
+    wrapper = _Wrapper()
+    obs = torch.zeros(1, student.history_len * student.frame_dim)
+    torch.onnx.export(
+        wrapper,
+        obs,
+        os.path.join(path, filename),
+        export_params=True,
+        opset_version=18,
+        verbose=verbose,
+        input_names=["obs"],
+        output_names=["actions"],
+        dynamic_axes={},
+    )
 
 
 @hydra_task_config(args_cli.task, args_cli.agent)
@@ -167,10 +216,85 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     else:
         normalizer = None
 
+    # locate the TCN policy net if present: the distillation student lives under `.student`, the PPO
+    # fine-tune actor under `.actor` (both are TCNStudentNet). A plain PPO teacher's Sequential actor
+    # has no `history_len`, so it falls back to the stock ONNX exporter.
+    tcn_net = getattr(policy_nn, "student", None)
+    if tcn_net is None:
+        tcn_net = getattr(policy_nn, "actor", None)
+    if tcn_net is None or not hasattr(tcn_net, "history_len"):
+        tcn_net = None
+
     # export policy to onnx/jit
     export_model_dir = os.path.join(os.path.dirname(resume_path), "exported")
     export_policy_as_jit(policy_nn, normalizer=normalizer, path=export_model_dir, filename="policy.pt")
-    export_policy_as_onnx(policy_nn, normalizer=normalizer, path=export_model_dir, filename="policy.onnx")
+    if tcn_net is not None:
+        _export_tcn_policy_as_onnx(tcn_net, normalizer, export_model_dir, filename="policy.onnx")
+    else:
+        export_policy_as_onnx(policy_nn, normalizer=normalizer, path=export_model_dir, filename="policy.onnx")
+
+    # deployment bundle (HANDOFF §4): everything the on-robot (Raspberry Pi) control loop needs to
+    # reconstruct `target = default + amp_eff*ref(phase) + action_scale*action` from the raw policy
+    # output, written NEXT TO the exported policy.onnx so the two artifacts can't drift apart.
+    if args_cli.dump_ref:
+        plen_env = env.unwrapped
+        if not hasattr(plen_env, "_gait_ref_table"):
+            raise RuntimeError("--dump_ref: this task's env has no _gait_ref_table (not the PLEN env).")
+        from PLEN_ISSAC.tasks.direct.plen_issac.plen_issac_env_cfg import LEG_JOINT_NAMES
+
+        _, leg_names = plen_env.robot.find_joints(LEG_JOINT_NAMES)
+        plen_cfg = plen_env.cfg
+        dump_path = os.path.join(export_model_dir, "deploy_ref.npz")
+        ref_bundle = dict(
+            # (n_samples, 12) UNSCALED joint-angle offsets from the default pose over one stride
+            # cycle. Consumers index by phase in [0,1): idx = phase*n_samples, linear interpolation
+            # with wraparound, then scale by amp_eff (see target_rule). Column order = leg_joint_names.
+            ref_table=plen_env._gait_ref_table.cpu().numpy(),
+            leg_joint_names=np.array(leg_names),
+            default_leg_joint_pos=plen_env._default_leg_joint_pos[0].cpu().numpy(),
+            policy_dt_s=float(plen_env.step_dt),
+            gait_cycle_time_s=float(plen_cfg.gait_cycle_time_s),
+            action_scale=float(plen_cfg.action_scale),
+            imitation_full_speed=float(plen_cfg.imitation_full_speed),
+            ref_amp_ramp_s=float(plen_cfg.ref_amp_ramp_s),
+            residual_mode=bool(plen_cfg.residual_mode),
+            ema_alpha=float(plen_cfg.ema_alpha),
+            stand_cmd_deadband_lin=float(plen_cfg.stand_cmd_deadband_lin),
+            stand_cmd_deadband_ang=float(plen_cfg.stand_cmd_deadband_ang),
+            target_rule=(
+                "target(12) = default_leg_joint_pos + amp_eff * interp(ref_table, phase)"
+                " + action_scale * action; amp = clamp(|cmd_vx| / imitation_full_speed, 0, 1);"
+                " amp_eff = amp * clamp(t_since_start / ref_amp_ramp_s, 0, 1) (amplitude ramp from"
+                " a standing start; also re-run it on every stand->walk transition); STAND (see"
+                " clock_rule) => amp = 0, so zero action holds the default pose."
+            ),
+            clock_rule=(
+                "phase += policy_dt_s / gait_cycle_time_s per policy step, wrapped to [0,1);"
+                " clock observation = (sin(2*pi*phase), cos(2*pi*phase));"
+                " STAND when |cmd_vx| < stand_cmd_deadband_lin AND |cmd_vy| < stand_cmd_deadband_lin"
+                " AND |cmd_wz| < stand_cmd_deadband_ang: freeze phase and publish (0,0) as the clock"
+                " observation (sin^2+cos^2=0 is the unique stand signature the policy was trained on)."
+            ),
+            ema_rule=(
+                "q_cmd(t) = ema_alpha * q_cmd(t-1) + (1 - ema_alpha) * target, run at 1 kHz"
+                " (10 substeps per 100 Hz policy step), matching the trained servo command chain."
+            ),
+        )
+        # For a TCN policy (distillation student / PPO fine-tune actor) the ONNX input is the
+        # flattened proprio-history window: the on-robot loop keeps a `history_len`-frame ring buffer
+        # of the 62-dim proprio frame (same order as the "policy" obs group), newest frame LAST,
+        # zero-filled on boot, flattened to history_len*frame_dim and fed to policy.onnx each step.
+        if tcn_net is not None:
+            ref_bundle["student_history_len"] = int(tcn_net.history_len)
+            ref_bundle["frame_dim"] = int(tcn_net.frame_dim)
+            ref_bundle["history_rule"] = (
+                "policy.onnx input = flatten(history[history_len, frame_dim]) with newest frame LAST;"
+                " frame = the 62-dim proprio 'policy' obs; ring buffer zero-filled on boot."
+            )
+        np.savez(dump_path, **ref_bundle)
+        print(f"[INFO] Wrote deployment bundle: {dump_path}")
+        env.close()
+        return
 
     dt = env.unwrapped.step_dt
 

@@ -91,6 +91,17 @@ class PlenIssacEnv(DirectRLEnv):
             (self.num_envs,), self.cfg.cmd_curriculum_init, device=self.device
         )
 
+        # Phase 7 student proprio-history window (N, H, 62), newest frame last; zeroed on reset.
+        # Only allocated when distillation asks for it (cfg.student_history_len > 0) -- PPO runs
+        # carry no cost. Emitted flattened as the "student_history" obs key in _get_observations.
+        if self.cfg.student_history_len > 0:
+            self._student_obs_history = torch.zeros(
+                self.num_envs,
+                self.cfg.student_history_len,
+                self.cfg.observation_space,
+                device=self.device,
+            )
+
         # gait phase clock in [0, 1) for the Phase 3 "contact state" reward's target-contact signal
         self._gait_phase = torch.zeros(self.num_envs, device=self.device)
 
@@ -511,7 +522,19 @@ class PlenIssacEnv(DirectRLEnv):
         )
 
         critic_obs = torch.cat((proprio, privileged), dim=-1)
-        return {"policy": proprio, "critic": critic_obs}
+        obs = {"policy": proprio, "critic": critic_obs}
+
+        # Phase 7 student history (cfg.student_history_len > 0): rolling window of the SAME noisy
+        # proprio frame, newest LAST, flattened. Zero rows (from _reset_idx) = "no history yet" --
+        # the Pi controller reproduces this by zero-initializing its ring buffer on boot. The gym
+        # obs spaces don't declare this key; RslRlVecEnvWrapper passes any dict key through
+        # (TensorDict(obs_dict)) and the env checker is disabled -- see PHASE7_DESIGN.md.
+        if self.cfg.student_history_len > 0:
+            self._student_obs_history = torch.roll(self._student_obs_history, shifts=-1, dims=1)
+            self._student_obs_history[:, -1, :] = proprio
+            obs["student_history"] = self._student_obs_history.flatten(1)
+
+        return obs
 
     def _get_rewards(self) -> torch.Tensor:
         # Full composite reward -- Katayama et al. (2504.00614) Table III. See plen_issac_env_cfg.py
@@ -779,6 +802,8 @@ class PlenIssacEnv(DirectRLEnv):
         self._servo_target[env_ids] = self._default_leg_joint_pos[env_ids]
         self._gait_phase[env_ids] = 0.0
         self._rsi_started[env_ids] = False  # default: fresh standing reset -> residual amp ramps in
+        if self.cfg.student_history_len > 0:
+            self._student_obs_history[env_ids] = 0.0
 
         # resample per-episode sensor bias (Table IV) and system delay
         num_reset = len(env_ids)
@@ -802,12 +827,17 @@ class PlenIssacEnv(DirectRLEnv):
         # (Both un-curriculum'd stage-2 attempts collapsed into a walk-and-fall equilibrium:
         # ep_len ~200-300, ~97% of episodes terminating, because full-speed commands from step 0
         # made falling the only way to chase tracking reward.)
-        fell = self.reset_terminated[env_ids]
-        survived = self.reset_time_outs[env_ids]
-        scale = self._cmd_scale[env_ids]
-        scale = torch.where(fell, scale * self.cfg.cmd_curriculum_down, scale)
-        scale = torch.where(survived, scale * self.cfg.cmd_curriculum_up, scale)
-        self._cmd_scale[env_ids] = torch.clamp(scale, self.cfg.cmd_curriculum_min, 1.0)
+        # cmd_curriculum_frozen (Phase 7 v2 distill fix): skip the adapt entirely so _cmd_scale
+        # stays pinned at cmd_curriculum_init for every env, every episode -- see its cfg comment.
+        if self.cfg.cmd_curriculum_frozen:
+            self._cmd_scale[env_ids] = self.cfg.cmd_curriculum_init
+        else:
+            fell = self.reset_terminated[env_ids]
+            survived = self.reset_time_outs[env_ids]
+            scale = self._cmd_scale[env_ids]
+            scale = torch.where(fell, scale * self.cfg.cmd_curriculum_down, scale)
+            scale = torch.where(survived, scale * self.cfg.cmd_curriculum_up, scale)
+            self._cmd_scale[env_ids] = torch.clamp(scale, self.cfg.cmd_curriculum_min, 1.0)
 
         # resample velocity commands, scaled by the env's earned curriculum level
         self._commands[env_ids, 0] = self._cmd_scale[env_ids] * sample_uniform(

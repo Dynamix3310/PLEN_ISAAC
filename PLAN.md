@@ -174,6 +174,15 @@ Apply this inside every phase that launches Isaac Sim (0, 1, 2, 3, 4, 5a, 6, 7, 
 
 **Critical unresolved gap to check first**: the installed `rsl_rl`'s `RslRlDistillationStudentTeacherCfg` is MLP-only — no config surface for a custom TCN architecture. Before writing training code, read the installed `rsl_rl` package source to determine whether it supports registering a custom policy class by string, or whether the loop must be hand-rolled. Document the finding before proceeding — don't guess the API (Isaac Lab's RSL-RL integration moves fast; re-check against whatever version is actually installed, not what this plan assumes).
 
+**RESOLVED + IMPLEMENTED (2026-07-17, rsl_rl 3.1.2 — see `PHASE7_DESIGN.md` for the full recon):**
+the runner `eval()`s `class_name` in a namespace containing `rsl_rl`, so injected dotted names
+(`"rsl_rl.modules.StudentTeacherTCN"`, `"rsl_rl.algorithms.PlenDistillation"`) work — no fork, no
+hand-rolled loop. Code written: `agents/tcn_student_teacher.py` (causal-TCN student + recon-loss
+distillation), `agents/rsl_rl_distill_cfg.py`, env `student_history_len` window, task id
+`PLEN-Flat-Distill-v0`, `train.py` substring-gate patch. CPU smoke `scripts/rsl_rl/test_tcn_student.py`
+ALL PASS (incl. bit-exact teacher load from a PPO-style checkpoint). Pending: Isaac integration
+smoke (needs GPU), then the real distill run against the winning stage-2 teacher checkpoint.
+
 **Gate**: sim/code only.
 
 ---
@@ -181,6 +190,8 @@ Apply this inside every phase that launches Isaac Sim (0, 1, 2, 3, 4, 5a, 6, 7, 
 ## Phase 8 — Student PPO fine-tune (stage 3, asymmetric actor-critic)
 
 **Goal**: Fine-tune the distilled student with PPO — actor = TCN student (proprioception only), critic = privileged-obs MLP. Watch for catastrophic forgetting via `play.py --video` A/B comparison before/after.
+
+**CODED + CPU-VERIFIED + GPU-SMOKE-VERIFIED, ready to launch (2026-07-19) — see `PHASE8_DESIGN.md` for the full recon/design and `HANDOFF.md` §"#1 NEXT ACTION" for the exact launch command and gates.** `TCNActorCritic(ActorCritic)` (`agents/tcn_student_teacher.py`) hosts the TCN student as the actor under stock `PPO`/`OnPolicyRunner`, critic warm-started from the teacher's `critic.*` via a pre-merge script (`make_student_ft_init.py`) so the launch needs zero `train.py` changes. CPU smoke (`test_tcn_actor_critic.py`) and an Isaac GPU smoke (5 iters, 256 envs) both passed clean. FT-init checkpoint already built at `logs/rsl_rl/plen_student_ft/00_init/model_0.pt` from the v2 distillation student (`model_1799.pt`, GUI-verified: faster + less shake than v1, still slower than the teacher — this is the pre-FT A/B baseline). Blocking only on user sign-off for the real 1024-env/1500-iter GPU run.
 
 **Gate**: sim/code only.
 
