@@ -72,12 +72,24 @@ class StudentFTPPOCfg(RslRlPpoAlgorithmCfg):
     value_loss_coef = 1.0
     use_clipped_value_loss = True
     clip_param = 0.2
-    entropy_coef = 0.002  # validated anti-jitter value (teacher v13); do NOT re-tune
+    # entropy_coef history (2026-07-19): 0.002 (teacher's from-scratch value, copied unexamined) let
+    # the FT v1 run (6000 iters) regress the whole way -- gait_imitation 3.7->1.3, contact_state
+    # 1.6->0.6, reward 150->26, GUI "slower and shakier than teacher". Cutting to 0.0005 (v2, 9000
+    # iters) overcorrected: std collapsed monotonically the entire run (0.15->0.13->0.10->0.07, well
+    # below the teacher's healthy 0.28-0.31 band), gait_imitation and contact_state both fell further
+    # (to ~0.4-0.6 / ~0.2), reward went NEGATIVE, and the GUI verdict was flat-out worse -- "feet
+    # didn't lift, walk very slowly" (dead-exploration collapse, same mechanism as teacher v11's
+    # pinned-std regression, just from starving entropy instead of over-supplying it). Splitting the
+    # difference for the next attempt (v3, NOT YET LAUNCHED -- see HANDOFF.md).
+    entropy_coef = 0.001
     num_learning_epochs = 5
     num_mini_batches = 4
     learning_rate = 3.0e-4  # gentler than the teacher's 1e-3 -- fine-tune, not from-scratch
     schedule = "adaptive"
-    desired_kl = 0.01
+    # 0.01 (the teacher's value) allowed large enough per-update policy shifts to walk an
+    # already-good actor away from its initialization with no anchor pulling it back; halved for a
+    # tighter trust region during fine-tune.
+    desired_kl = 0.005
     gamma = 0.99
     lam = 0.95
     max_grad_norm = 1.0

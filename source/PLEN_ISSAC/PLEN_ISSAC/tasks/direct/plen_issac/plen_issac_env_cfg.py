@@ -494,8 +494,14 @@ class PlenIssacDistillEnvCfg(PlenIssacEnvCfg):
 @configclass
 class PlenIssacStudentFTEnvCfg(PlenIssacDistillEnvCfg):
     """Phase 8 PPO fine-tune env: identical to the distill env (history obs on, cmd_curriculum_init
-    0.89 inherited) except the command curriculum is ADAPTIVE again -- PPO self-paces the walking
-    speed like the teacher did, rather than staying frozen at the distillation snapshot. Registered
-    under PLEN-Flat-StudentFT-v0."""
+    0.89 inherited). Registered under PLEN-Flat-StudentFT-v0.
 
-    cmd_curriculum_frozen = False
+    cmd_curriculum_frozen kept True (2026-07-19, post-mortem on the first 6000-iter FT run): letting
+    it adapt let the task get EASIER in lockstep with the policy getting worse -- gait_imitation fell
+    3.7->1.3 and contact_state 1.6->0.6 over the run while curriculum eased 0.92->0.61, masking a
+    self-degrading policy behind a shrinking reward instead of exposing it (same failure shape as the
+    teacher's v11 regression: "curriculum easing the task yet falls still increasing = policy
+    self-degrading, not task-difficulty"). Freezing at the teacher's own equilibrium removes that
+    confound so a regression shows up immediately instead of being cushioned by an easier task."""
+
+    cmd_curriculum_frozen = True

@@ -1,50 +1,98 @@
 # Session handoff — read this first
 
-Last updated **2026-07-19**. Phase 6 (teacher) and Phase 7 (student distillation) **fully
-consolidated**. **Phase 8 (PPO fine-tune) is CODED, CPU-verified, GPU-smoke-verified, and its
-FT-init checkpoint is already built — it is ready to launch, needs only the user's go.** Deep
-history: `NOTES_INSTALL.md`, `PLAN.md` (11-phase roadmap), `GUI_GUIDE.md`, `PHASE7_DESIGN.md`,
+Last updated **2026-07-20**. Phase 6 (teacher) and Phase 7 (student distillation) **fully
+consolidated**. **Phase 8 (PPO fine-tune) v3 (`entropy_coef=0.001`) is a GUI-VERIFIED WIN** — first
+FT config to beat both the teacher and the pre-FT student. Launched, ran to iter 1800/4000, killed
+mid-run for a GUI spot-check (numeric gates were ambiguous — see record below), user verdict on
+`model_1800.pt`: **"looks better than ever, walks faster than teacher and student, still shaking
+but not affecting balance"**, confirmed again on direct A/B against teacher `model_8400` and student
+`model_1799`: **"better than teacher and student (faster and more stable)."** Training is currently
+**PAUSED** at iter 1800 (process killed for the GUI check, not crashed) — next action is to decide
+whether to resume to the full 4000-iter budget or treat `model_1800.pt` as the new champion as-is.
+Deep history: `NOTES_INSTALL.md`, `PLAN.md` (11-phase roadmap), `GUI_GUIDE.md`, `PHASE7_DESIGN.md`,
 `PHASE8_DESIGN.md`. Auto-memory: `~/.claude/projects/-home-dynamix-ws-PLEN-ISAAC/memory/` (read
 `phase-status-plen.md`).
 
 ---
 
-## #1 NEXT ACTION — launch the Phase 8 PPO fine-tune (everything else is done)
+## #1 NEXT ACTION — decide: resume v3 to iter 4000, or stop and promote `model_1800.pt`
 
-Everything below the "user go" gate is already true: the FT-init checkpoint exists, an Isaac GPU
-smoke test passed cleanly, the pre-FT GUI baseline is recorded. **All that's missing is asking the
-user to launch the real run** (standing rule: sign-off before any GPU run >15-20 min — do not skip
-this, a prior session already asked and the user said "not yet, write a handoff instead").
+**v3 (`entropy_coef=0.001`) GUI-verified as a win over both teacher and pre-FT student — see result
+box above.** Run dir `logs/rsl_rl/plen_student_ft/2026-07-20_03-03-32/`, resumed from
+`00_init/model_0.pt` (fresh optimizer, iter 0), killed at **iter 1800/4000** for the GUI check —
+process is dead, not crashed, GPU is free. To resume: same launch command below but
+`--resume --load_run 2026-07-20_03-03-32 --checkpoint model_1800.pt` (real resume this time, takes
+the `load_state_dict → True` branch, optimizer restored) — **do NOT `--load_run 00_init` again**,
+that would restart from iter 0 and throw away this progress.
 
-**Launch command** (env activation block is below in "Environment activation"):
+**Numeric gates were ambiguous at the point of the kill** (this is why it was a GUI call, not an
+auto-continue): at iter 300 `gait_imitation`/`contact_state` were 3.34/1.34 (strong), dipped at 800
+(1.55/0.69), recovered at 1000/1500 (3.15/1.38, 2.57/1.04), then drifted back down by iter 1787
+(2.03/0.89) — oscillating at/below the v1-failure reference points (v1 iter~700: 3.7/1.6; iter~1500:
+2.2/0.9) rather than cleanly diverging from them. **`std` was the reassuring signal**: flat at 0.15
+from iter ~1050 onward (not still collapsing like v2's 0.15→0.07 death spiral), and `Mean reward`
+stayed positive (59–132) the whole time. The GUI overruled the ambiguous scalars, per this project's
+standing rule — see the v1/v2/v3 record below for the full comparison table.
+
+**Two prior real launches, both real failures, opposite mechanisms — read this before touching
+entropy_coef/desired_kl again:**
+
+- **v1** (`entropy_coef=0.002`, `desired_kl=0.01`, curriculum ADAPTIVE, 6000 iters, run
+  `2026-07-19_02-38-45`, final `model_5999.pt`): regressed the whole run. `gait_imitation` 3.7→1.3,
+  `contact_state` 1.6→0.6, mean reward 150→26, curriculum eased 0.92→0.61 in lockstep (masking the
+  decline behind an easier task instead of exposing it — same shape as teacher v11's regression).
+  **GUI verdict: "still a little slower and more sha[ky] then teacher."**
+- **v2** (`entropy_coef=0.0005`, `desired_kl=0.005`, curriculum FROZEN at 0.89, 9000 iters, run
+  `2026-07-19_08-53-12`, final `model_8999.pt`): overcorrected. `std` collapsed monotonically the
+  ENTIRE run (0.15→0.13→0.10→0.07 — well below the teacher's healthy 0.28-0.31 band),
+  `gait_imitation`/`contact_state` fell even further (~0.4-0.6 / ~0.2), mean reward went NEGATIVE.
+  **GUI verdict: "feet didn't lift, walk very slowly"** — dead-exploration collapse, the same
+  mechanism as teacher v11's pinned-std regression, just from starving entropy instead of
+  over-supplying it.
+- Curriculum-freeze (`cmd_curriculum_frozen=True` in `PlenIssacStudentFTEnvCfg`, added before v2) is
+  NOT implicated in either failure — keep it; it just removes a confound.
+
+**v3 config (written, worktree, NOT YET LAUNCHED): `entropy_coef=0.001`** in
+`agents/rsl_rl_student_ft_cfg.py` — splits the difference between v1 (too high) and v2 (too low).
+`desired_kl` stays at `0.005`, curriculum stays frozen. Syntax-checked (`py_compile` clean), NOT
+GPU-smoke-tested yet, NOT launched.
+
+**Launch command** (env activation block is below in "Environment activation"; run the 5-iter/256-env
+smoke test first per project convention before committing to a real run):
 
 ```bash
 python -u scripts/rsl_rl/train.py --task PLEN-Flat-StudentFT-v0 --headless --device cuda \
-  --num_envs 1024 --max_iterations 1500 --seed 0 \
+  --num_envs 1024 --max_iterations <N> --seed 0 \
   --resume --load_run 00_init --checkpoint model_0.pt
 ```
 
 This resumes from `logs/rsl_rl/plen_student_ft/00_init/model_0.pt` (the pre-built FT-init
 checkpoint — see below), which makes `TCNActorCritic.load_state_dict` take its `student.*→actor.*`
 remap branch and return `False`, so the run starts a FRESH optimizer at iteration 0 (not a real
-resume) — this is by design, verified by the GPU smoke test (see below).
+resume) — this is by design, verified by both prior GPU launches.
 
-**Gates while it runs** (from `PHASE8_DESIGN.md`):
-- **+300 sanity**: mean reward ≥ the iteration-0 value; `std` in 0.1–0.4; curriculum ≥0.89 not
-  regressing; adaptive LR not pinned at its floor. A crash below iter-0's reward = catastrophic
-  forgetting → kill and reassess (recovery ladder in Risks below).
-- **~800 kill-gate**: reward trending up, curriculum past ~0.92, `std` < 0.4.
-- **Final verdict = GUI A/B, not scalars** (project's own repeated lesson — Phase 6 v6-v9 and Phase
-  7 both had good scalars with GUI-visible failures). Compare: FT checkpoint vs the **pre-FT
-  baseline `model_1799.pt`** (v2 distill student, already GUI-verified this session — see below)
-  vs teacher `model_8400`. Success = walks ≥ teacher speed at cmd ~0.9, no new jitter, gait
-  character preserved.
+**Gates while it runs — WATCH `gait_imitation`/`contact_state` DIRECTLY, not just reward/curriculum**
+(both prior failures were visible in these two terms hundreds of iterations before the GUI
+confirmed them; curriculum is frozen this time so it can't mask anything):
+- **+300 sanity**: `gait_imitation`/`contact_state` not below their iter-1 values; `std` in
+  0.15–0.35 and NOT monotonically trending toward either edge over several checkpoints (both prior
+  failures showed a clean, sustained trend by iter ~1000-2000, not just noise — a `std` that keeps
+  moving the same direction checkpoint after checkpoint is the real tell, not any single reading).
+- **~800-1000 kill-gate**: if `gait_imitation`/`contact_state` are BELOW their v1-at-the-same-iter
+  values (v1: iter~700 gait 3.7/contact 1.6; iter~1500 gait 2.2/contact 0.9), something is still
+  wrong — kill and reassess rather than hoping it recovers (v2 gave a false-positive recovery signal
+  at iter 2011 — gait_imitation climbed 1.26→2.63 — then collapsed hard by iter 3020; don't trust one
+  good checkpoint as a trend).
+- **Final verdict = GUI, not scalars** — this project's lesson has now repeated on Phase 8 itself,
+  not just earlier phases. Compare: FT checkpoint vs pre-FT `model_1799.pt` (Phase 7 v2 student) vs
+  teacher `model_8400`. Success = walks ≥ teacher speed at cmd ~0.9, no new jitter, feet actually
+  lift, gait character preserved.
 
-**If the user says go:** launch headless + backgrounded (`nohup ... &`, log to `~/isaac_logs/`),
-monitor via TensorBoard (`logs/rsl_rl/plen_student_ft/<new run dir>/`) and the gates above; DO NOT
-`--resume` a second time into `00_init` (it's a pseudo-checkpoint, not a real training history) —
-resume future interruptions from the run's own `logs/rsl_rl/plen_student_ft/<timestamp>/` dir
-instead, which will take the `load_state_dict → True` branch (real resume, optimizer restored).
+**If a v3 kill-or-continue call is ambiguous: ask the user rather than guessing** — v2's std-collapse
+was flagged to the user at iter 4028 (well before the run finished at 9000); they chose to let it
+ride, and it did fully collapse by the end. Surfacing the call early was right even though the
+answer was "keep going" — it meant the collapse was diagnosed and explained immediately when the
+run finished, instead of needing fresh investigation.
 
 ## What's already done for Phase 8 (this session, 2026-07-18/19)
 
@@ -94,9 +142,12 @@ instead, which will take the `load_state_dict → True` branch (real resume, opt
 | what | where |
 |---|---|
 | **teacher champion (v13)** | `logs/rsl_rl/plen_teacher/2026-07-17_21-28-46/model_8400.pt` |
+| **Phase 8 FT v3 (GUI-verified NEW OVERALL BEST, iter 1800/4000, run paused not finished)** | `logs/rsl_rl/plen_student_ft/2026-07-20_03-03-32/model_1800.pt` |
 | **v2 distill student (GUI-verified pre-FT baseline)** | `logs/rsl_rl/plen_student/2026-07-18_21-53-41/model_1799.pt` |
 | v1 distill student (superseded, slower/shakier) | `logs/rsl_rl/plen_student/2026-07-18_00-13-35/model_8499.pt` |
-| **Phase 8 FT-init (ready to launch from)** | `logs/rsl_rl/plen_student_ft/00_init/model_0.pt` |
+| Phase 8 FT-init (v3's start point, iter 0) | `logs/rsl_rl/plen_student_ft/00_init/model_0.pt` |
+| Phase 8 FT v1 (superseded — regressed, GUI "slower/shakier than teacher") | `logs/rsl_rl/plen_student_ft/2026-07-19_02-38-45/model_5999.pt` |
+| Phase 8 FT v2 (superseded — dead-exploration collapse, GUI "feet didn't lift") | `logs/rsl_rl/plen_student_ft/2026-07-19_08-53-12/model_8999.pt` |
 | Phase 8 GPU smoke (throwaway, 5 iters only, NOT a real run) | `logs/rsl_rl/plen_student_ft/2026-07-19_02-25-01/` |
 | training logs | `~/isaac_logs/phase8_gpu_smoke.log`, `play_v2_distill_student.log`, `train_phase7_student.log`, `train_v13.log` |
 
@@ -225,6 +276,23 @@ staying near the teacher's 0.89. **v2 fixed this** (`cmd_curriculum_frozen=True,
 cmd_curriculum_init=0.89` in `PlenIssacDistillEnvCfg`) and reached `mean_cmd_scale=0.89` exactly —
 GUI-verified faster and smoother than v1, though still slower than the teacher (see #1 NEXT ACTION
 above — this residual gap is exactly what Phase 8's PPO fine-tune targets).
+
+## Phase 8 FT v1/v2/v3 record (for context — v3 is champion, don't re-litigate)
+
+| | v1 | v2 | v3 (champion) |
+|---|---|---|---|
+| run dir | `2026-07-19_02-38-45` | `2026-07-19_08-53-12` | `2026-07-20_03-03-32` |
+| entropy_coef | 0.002 | 0.0005 | **0.001** |
+| desired_kl | 0.01 | 0.005 | 0.005 |
+| curriculum | adaptive | frozen 0.89 | frozen 0.89 |
+| iters run | 6000 (full) | 9000 (full) | 1800/4000 (paused) |
+| std trend | n/a (not the failure mode) | monotonic collapse 0.15→0.07 | flat 0.15 from iter ~1050 |
+| final checkpoint | `model_5999.pt` | `model_8999.pt` | `model_1800.pt` |
+| GUI verdict | "slower and shakier than teacher" | "feet didn't lift, walk very slowly" | **"better than teacher and student — faster and more stable"** |
+
+`entropy_coef=0.001` (splitting v1/v2's difference) is the validated fix. `desired_kl=0.005` and
+`cmd_curriculum_frozen=True` (both introduced before v2) are not implicated in either prior failure
+and carried into v3 unchanged.
 
 ## Robot facts (quick reference)
 
