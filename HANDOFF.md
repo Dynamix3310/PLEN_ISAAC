@@ -55,9 +55,23 @@ way; see below.) GPU work stays serialised between the two tracks.
 | FT variant `plen_student_ft/2026-07-20_04-55-09` (the dead-end 3999 run) | gone, and not wanted — it was GUI-verified worse than 1800 |
 
 **Nothing else was affected**: the champion and every stage milestone live in `logs/stages/`,
-which exists precisely for this. **Rule now standing: archive a milestone's run dir to
-`logs/stages/` when it is reached, and check `<worktree>/logs/` before removing any worktree.**
-Written up in `logs/stages/README.md`.
+which exists precisely for this.
+
+### Archiving rule (user directive, 2026-07-21)
+
+Checkpoints **stay in the worktree's `logs/`** — that is the working area. `logs/stages/` is a
+**curated shortlist, not a backup**: copy a run dir out only when it is a genuinely new milestone,
+and keep it lean.
+
+Copy out when the run is a GUI-verified stage champion, the **first** time a capability appears
+(first standing, first foot lift, first forward travel), or something later work starts from
+(resume base, distillation teacher, deployment source). Do **not** copy intermediate iterations,
+runs superseded within the same stage, dead ends, or smoke tests — and an old archive that a newer
+milestone supersedes may be deleted.
+
+**Before removing any worktree, look at its `logs/`** (`du -sh <worktree>/logs/`): it is gitignored,
+so `git status` hides it and `git worktree remove` deletes it without warning, no `--force` needed.
+Full rule in `logs/stages/README.md`.
 
 ---
 
