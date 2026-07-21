@@ -1,0 +1,6 @@
+name: PLEN T4 Bridge Latency
+description: "Measures MPU<->MCU RouterBridge round-trip time at the real control-loop payload size"
+icon: ⏱️
+version: "1.0.0"
+ports: []
+bricks: []

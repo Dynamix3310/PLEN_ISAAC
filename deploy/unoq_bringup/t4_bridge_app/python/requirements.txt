@@ -1,0 +1,2 @@
+# T4 measures the bridge only -- standard library plus the App Lab runtime is enough.
+# onnxruntime/numpy are NOT needed here; T2 and T3 run outside App Lab over plain SSH.
