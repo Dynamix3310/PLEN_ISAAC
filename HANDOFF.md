@@ -1,6 +1,7 @@
 # Session handoff — read this first
 
-Last updated **2026-07-21**. Phase 6 (teacher) and Phase 7 (student distillation) **fully
+Last updated **2026-07-21 (evening — UNO Q hardware session)**. Sim work for this lineage is closed;
+the live track is hardware bring-up. Phase 6 (teacher) and Phase 7 (student distillation) **fully
 consolidated**. **Phase 8 (PPO fine-tune) v3 (`entropy_coef=0.001`) is a GUI-VERIFIED WIN** — first
 FT config to beat both the teacher and the pre-FT student. Launched, ran to iter 1800/4000, killed
 mid-run for a GUI spot-check (numeric gates were ambiguous — see record below), user verdict on
@@ -19,12 +20,51 @@ Deep history: `NOTES_INSTALL.md`, `PLAN.md` (11-phase roadmap), `GUI_GUIDE.md`, 
 `PHASE8_DESIGN.md`. Auto-memory: `~/.claude/projects/-home-dynamix-ws-PLEN-ISAAC/memory/` (read
 `phase-status-plen.md`).
 
+**Sim work is finished for this lineage. The live work is hardware** — see the UNO Q section below.
+
+---
+
+## Branch layout (changed 2026-07-21 — the old branch names are gone)
+
+`worktree-phase9-quantize` and `worktree-stage1-reward-rebalance` were **fast-forwarded into
+`master` and deleted** (both were strictly linear on top of it, so no merge commits). Everything
+through Phase 9 plus the UNO Q hardware work is on **`master`**, deliberately unpushed — the user
+curates and pushes history manually.
+
+**Two tracks, two worktrees, and that is the whole layout:**
+
+| worktree | branch | what |
+|---|---|---|
+| `.claude/worktrees/track1` | `worktree-track1` | the main line — 12-DOF champion, deployment, UNO Q hardware. Fast-forward into `master` at milestones |
+| `.claude/worktrees/track2` | `worktree-track2` | the parallel 18-DOF + terrain + MG90S-fidelity track (its own plan, uncommitted work in progress) |
+
+`track1` is **persistent** — do not create a throwaway worktree per task and do not delete it when a
+task ends. The symmetry with `track2` is the point: two long-lived names are much harder to delete
+by accident than a rotating set of task-named ones. (This session lost checkpoints exactly that
+way; see below.) GPU work stays serialised between the two tracks.
+
+### Checkpoints lost 2026-07-21 (do not go looking for these paths)
+
+`logs/` is gitignored, so `git worktree remove` deleted it **without warning and without needing
+`--force`**. Three un-archived run dirs died with the two removed worktrees:
+
+| gone | recoverable? |
+|---|---|
+| teacher v13 `plen_teacher/2026-07-17_21-28-46/model_8400.pt` | **actor lost.** Its critic survives inside `logs/stages/phase8_student_ft_v3/model_0.pt` (student-actor + teacher-critic merge). Its direct predecessor is intact: `logs/stages/stage2_walking_v2/model_5999.pt` (v10, GUI-verified forward walking). Rebuilding v13 = resume that with `entropy_coef=0.002` to ~8400 iters, ~3-4 h GPU |
+| v2 student `plen_student/2026-07-18_*` | **recovered** as `logs/stages/student_v2_recovered/student_v2_actor_from_ft_init.pt` (the FT init's actor is the student before any FT gradient step) |
+| FT variant `plen_student_ft/2026-07-20_04-55-09` (the dead-end 3999 run) | gone, and not wanted — it was GUI-verified worse than 1800 |
+
+**Nothing else was affected**: the champion and every stage milestone live in `logs/stages/`,
+which exists precisely for this. **Rule now standing: archive a milestone's run dir to
+`logs/stages/` when it is reached, and check `<worktree>/logs/` before removing any worktree.**
+Written up in `logs/stages/README.md`.
+
 ---
 
 ## PHASE 9 DONE sim-side (2026-07-21) — deployment bundle exists for both Pi 5 and Pi 4B
 
-Branch `worktree-phase9-quantize` (worktree `.claude/worktrees/phase9-quantize`, based on
-`worktree-stage1-reward-rebalance`). Deliverable: **`deploy/plen_champion/`** — four ONNX variants of
+(Branch names in this section are historical — that work is on `master`/`worktree-track1` now.)
+Deliverable: **`deploy/plen_champion/`** — four ONNX variants of
 champion `model_1800.pt` (fp32 / fp16 / int8_dynamic / int8_static), `deploy_ref.npz`,
 `quantization_report.json`, and a README carrying the full on-robot control-loop spec. Read that
 README before touching deployment; the summary is:
@@ -50,7 +90,77 @@ Closed-loop check at 64 envs: every variant matched the torch checkpoint with 0.
 **GUI verdict on the fp16 artifact is the open item** — a `play.py --policy_onnx policy_fp16.onnx`
 session was launched 2026-07-21; the user's eye is the gate, per this project's standing rule.
 
-## #1 NEXT ACTION — none open; `model_1800.pt` is the final champion, no DR axes left to try
+## HARDWARE: Arduino UNO Q validated on the real board (2026-07-21) — the live track
+
+A second deployment target next to Pi 5 + ESP32: **one Arduino UNO Q** doing both jobs (QRB2210
+Linux side runs the policy, STM32U585 runs real-time IO). The board is in hand and **all five
+bring-up tests have been run on it**. Docs: `deploy/HARDWARE_UNOQ.md` (written as a diff against
+`deploy/HARDWARE_ESP32.md` — power rules, joint map, calibration order and packet semantics are
+referenced there, not duplicated), test kit + measured results in `deploy/unoq_bringup/README.md`.
+
+Board is at **`arduino@dynamix.local` (192.168.100.20)**; it has no `rsync`, so use `scp` or
+tar-over-ssh. App Lab apps live under `~/ArduinoApps/`.
+
+| test | verdict |
+|---|---|
+| T1 sysinfo | aarch64, Debian 13, Python 3.13.5, 4 GB, Kryo-V2 x4 @2016 MHz, **no `asimdhp`** |
+| T2 onnxruntime | **`policy_fp32.onnx` p95 1.909 ms**, 12.4x slower than the x86 dev box. fp16 is *slower* than fp32 here (no native FP16 math) — this contradicts the Pi 5 advice above, which stands only for Pi 5 |
+| T3 5-min soak | **0/30000 overruns**, loop p95 2.976 ms, all four cores held 2016 MHz, 48 C plateau — **no heatsink needed** |
+| T4 bridge | at 1 Mbaud: round trip p95 **5.962 ms** (fixed 3.0 + payload 2.9), one-way push **0.219 ms, 2000/2000 delivered** |
+| T5 I2C | only `i2c-0` is free on the Linux side; `i2c-1` is kernel-owned, `i2c-2` is the anx7625 display AUX channel (ACKs every address) |
+
+**Design consequence — the control loop is pipelined**, not request/response: the MCU pushes sensor
+frames on its own 100 Hz clock and Python pushes targets back, each direction one-way. MPU cost per
+cycle is then ~2.7 ms (inference 2.5 + push 0.2) instead of 8.5 ms. Price is one control cycle of
+added latency, **which was verified in sim and passed** (next section).
+
+### Hardware gotchas (each cost real time — all are in the docs too)
+
+- **RouterBridge is a physical UART**, `/dev/ttyHS1` at **115200 by default**, MessagePack-RPC via a
+  Go daemon. That default cannot carry 100 Hz at full payload (needs 12 kB/s against an 11.5 kB/s
+  ceiling) and measured p95 16.2 ms. Raise it on **both** sides: a systemd drop-in with
+  `--serial-baudrate 1000000` **and** `Bridge.begin(1000000)` in the sketch. Mismatch = total silence.
+- **A systemd drop-in without a `[Service]` header is silently ignored.** `systemctl cat` still
+  prints the file, so it looks applied. Verify with `systemctl show arduino-router -p ExecStart`.
+  The `--after-ready` gpioset argument must be copied verbatim (it releases the MCU) and quoted with
+  double quotes, not single.
+- **MessagePack picks integer encoding by value, not by declared type.** An RPC parameter declared
+  `uint8_t` rejects every value below 128 (`Wrong type parameter in position: 0`) — it failed
+  exactly 3056/6000 calls, identically at both baud rates, which is what exposed it.
+  **Bridge parameters must be `int32_t`.**
+- App Lab's `App.run` takes **`user_loop=`** (called repeatedly, Arduino-style), not `user_thread=`.
+- Sketches are flashed to STM32 **flash via SWD/OpenOCD**, independent of the bridge — a broken
+  bridge config can always be reflashed.
+
+### Open item — the only one left
+
+**Does the header I2C reach Linux or the MCU?** An empty bus scan proves nothing; attach a real
+device (PCA9685 at 0x40, or an MPU6050 at 0x68) and scan from both sides. This decides whether a
+**TCA9548A** is needed for the three MPU6050s (they only have two addresses). **Do not buy that
+part until this is answered.** After it: write the real firmware per `HARDWARE_ESP32.md` section 9,
+adapted by `HARDWARE_UNOQ.md` section 5 (`SerialRobotIO` becomes `BridgeRobotIO`; `pi5_run.py`
+itself does not change — that is what the `RobotIO` boundary is for).
+
+## Latency verification — the pipelined design passed (2026-07-21)
+
+The sim **already models control latency** (`system_delay_max_steps = 10`: a per-env delay drawn
+from [0, 10] ms, applied to the target joint position before the EMA filter), so the champion was
+trained under 0-10 ms. The pipelined bridge adds ~10 ms more, landing at 15-20 ms — outside that.
+
+`scripts/rsl_rl/delay_sweep.py` pins every env to a fixed delay (new cfg field
+`system_delay_min_steps`; set min == max) and sweeps. With `model_1800.pt`, 128 envs, cmd 0.0445 m/s:
+
+| delay ms | 0 | 5 | 10 | 15 | 20 | 30 |
+|---|---|---|---|---|---|---|
+| actual m/s | 0.0293 | 0.0251 | 0.0260 | 0.0261 | 0.0271 | 0.0238 |
+| fall step % | 0.2 | 0.3 | 0.2 | 0.3 | 0.3 | 0.2 |
+
+Falls are flat across the whole range and velocity does not decay monotonically (20 ms beats 5 ms),
+so the spread is noise. Even 30 ms — three times the trained range — still stands. **No
+delay-aware retrain is needed.** (Achieved speed is ~60% of command at every level alike: that is
+the pre-existing tracking error, not a latency effect.)
+
+## #1 NEXT ACTION — hardware I2C ownership test (see the UNO Q section above); sim side is closed
 
 **v3 (`entropy_coef=0.001`) GUI-verified as a win over both teacher and pre-FT student, and its
 resume-to-completion (`model_3999.pt`) GUI-verified WORSE than `model_1800.pt` — see result box
@@ -204,11 +314,11 @@ run finished, instead of needing fresh investigation.
 
 | what | where |
 |---|---|
-| **teacher champion (v13)** | `logs/rsl_rl/plen_teacher/2026-07-17_21-28-46/model_8400.pt` |
-| **Phase 8 FT v3 (GUI-verified NEW OVERALL BEST, iter 1800/4000, run paused not finished)** | `logs/rsl_rl/plen_student_ft/2026-07-20_03-03-32/model_1800.pt` |
-| **v2 distill student (GUI-verified pre-FT baseline)** | `logs/rsl_rl/plen_student/2026-07-18_21-53-41/model_1799.pt` |
-| v1 distill student (superseded, slower/shakier) | `logs/rsl_rl/plen_student/2026-07-18_00-13-35/model_8499.pt` |
-| Phase 8 FT-init (v3's start point, iter 0) | `logs/rsl_rl/plen_student_ft/00_init/model_0.pt` |
+| **Phase 8 FT v3 — THE CHAMPION** | **`logs/stages/phase8_student_ft_v3/model_1800.pt`** (archived copy; the original run dir is gone) |
+| teacher champion (v13) | **DELETED 2026-07-21** — was `logs/rsl_rl/plen_teacher/2026-07-17_21-28-46/model_8400.pt`. Nearest live substitute: `logs/stages/stage2_walking_v2/model_5999.pt` |
+| v2 distill student | **run dir deleted**; actor recovered at `logs/stages/student_v2_recovered/student_v2_actor_from_ft_init.pt` |
+| Phase 8 FT-init (v3's start point, iter 0 — student actor + teacher critic merged) | `logs/stages/phase8_student_ft_v3/model_0.pt` |
+| deployment artifacts (in git, not gitignored) | `deploy/plen_champion/policy_{fp32,fp16,int8_*}.onnx` + `deploy_ref.npz` |
 | Phase 8 FT v1 (superseded — regressed, GUI "slower/shakier than teacher") | `logs/rsl_rl/plen_student_ft/2026-07-19_02-38-45/model_5999.pt` |
 | Phase 8 FT v2 (superseded — dead-exploration collapse, GUI "feet didn't lift") | `logs/rsl_rl/plen_student_ft/2026-07-19_08-53-12/model_8999.pt` |
 | Phase 8 GPU smoke (throwaway, 5 iters only, NOT a real run) | `logs/rsl_rl/plen_student_ft/2026-07-19_02-25-01/` |
