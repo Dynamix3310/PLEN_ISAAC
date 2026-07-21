@@ -86,6 +86,56 @@ per policy step (100 Hz):
 
 Zero action while standing therefore holds the default pose exactly.
 
+## Running it on a Raspberry Pi 5 (or 4B)
+
+`pi5_run.py` in this directory is the complete loop except the hardware boundary. Copy the whole
+folder to the board.
+
+**1. Prerequisites.** 64-bit Raspberry Pi OS is **required** — onnxruntime ships no 32-bit ARM
+wheels. Then:
+
+```bash
+sudo apt install python3-pip
+pip3 install onnxruntime numpy
+python3 -c "import onnxruntime; print(onnxruntime.__version__)"
+```
+
+**2. Self-test with the robot unpowered** — fake sensors, no hardware writes, answers the only
+question this repo cannot answer from x86: does the graph fit the 10 ms control period on YOUR
+board?
+
+```bash
+python3 pi5_run.py --dry-run --duration 20 --model policy_fp16.onnx   # policy_fp32.onnx on a 4B
+```
+
+It prints inference mean/p50/p95/max, whole-loop timing, and the overrun count against the 10 ms
+budget. On this x86 box the same command reports ~0.30 ms inference and 0 overruns; a Pi 5 should
+land in the low single-digit milliseconds. If overruns appear, try `--threads 4`, then
+`policy_int8_static.onnx` (fastest, but it is the variant that changed the gait — re-verify in sim
+before trusting it on hardware).
+
+**3. Implement `RobotIO`** — the two methods in `pi5_run.py`: `read_sensors()` returns one snapshot
+(12 joint angles in rad and velocities in rad/s in `leg_joint_names` order, torso IMU accel/gyro/
+projected-gravity, both foot IMUs), `write_joint_commands(q_cmd)` sends 12 absolute joint angles in
+rad. Units and frames must match the simulator exactly; `deploy_ref.npz["frame_units"]` is the
+authoritative statement of them. Two easy mistakes: joint angles enter the observation **relative
+to `default_leg_joint_pos`** (`pi5_run.py` does that subtraction — feed it absolutes), and
+`previous_action` is the raw network output of the previous step, **not** the joint target.
+
+**Servo driver caveat (Pi 5)**: the Pi 5 moved GPIO behind the RP1 southbridge, which breaks
+register-poking libraries (`RPi.GPIO`, classic `pigpio`). Use `lgpio`/`gpiod`, or drive the servos
+over I2C with a PCA9685 board — decide this before writing `write_joint_commands`.
+
+**4. First powered run: suspend the robot.** The policy starts from a zero-filled history window,
+so its first ~50 steps (0.5 s) are fed partly-empty context. `pi5_run.py` clamps every target to
+±`--clip_rad` around the default pose as a crude backstop; keep the robot off the ground until you
+have watched a full stand → walk → stand cycle.
+
+**5. Sanity checks worth running on the board**, in this order: stand only (`--cmd_vx 0`, joints
+should hold the default pose, since zero command means zero reference amplitude), then a walk
+command (`--cmd_vx 0.04`) with the robot suspended, watching for the 1.58 s gait period, and only
+then ground contact.
+
 ## Reproducing this bundle
 
 ```bash

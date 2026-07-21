@@ -308,6 +308,33 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                 "policy.onnx input = flatten(history[history_len, frame_dim]) with newest frame LAST;"
                 " frame = the 62-dim proprio 'policy' obs; ring buffer zero-filled on boot."
             )
+            # The frame's field order is THE thing the on-robot code is most likely to get wrong
+            # (it is only implicit in `_get_observations`'s torch.cat), so record it explicitly:
+            # (name, width) pairs in order, summing to frame_dim.
+            ref_bundle["frame_layout"] = np.array(
+                [
+                    ("commands_vx_vy_wz", 3),
+                    ("gait_clock_sin_cos", 2),
+                    ("torso_imu_lin_acc_b", 3),
+                    ("torso_imu_ang_vel_b", 3),
+                    ("torso_imu_projected_gravity_b", 3),
+                    ("joint_pos_rel_to_default", 12),
+                    ("joint_vel", 12),
+                    ("previous_action", 12),
+                    ("l_foot_imu_lin_acc_b", 3),
+                    ("l_foot_imu_ang_vel_b", 3),
+                    ("r_foot_imu_lin_acc_b", 3),
+                    ("r_foot_imu_ang_vel_b", 3),
+                ],
+                dtype=object,
+            )
+            ref_bundle["frame_units"] = (
+                "commands m/s and rad/s; joint angles rad RELATIVE to default_leg_joint_pos, in"
+                " leg_joint_names order; joint velocities rad/s; IMU accelerations m/s^2 and"
+                " angular rates rad/s in each sensor's own body frame; projected gravity = unit"
+                " gravity vector expressed in the torso frame; previous_action = the raw 12-dim"
+                " network output from the PREVIOUS policy step (zeros on boot), NOT the joint target."
+            )
         np.savez(dump_path, **ref_bundle)
         print(f"[INFO] Wrote deployment bundle: {dump_path}")
         env.close()

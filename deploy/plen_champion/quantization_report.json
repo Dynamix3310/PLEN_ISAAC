@@ -1,6 +1,10 @@
 {
   "source_onnx": "/home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/phase9-quantize/logs/rsl_rl/plen_student_ft/2026-07-20_03-03-32/exported/policy.onnx",
   "n_obs": 512,
+  "layout_check": {
+    "history_shift_max_err": 0.0,
+    "previous_action_slice_max_err": 0.0003243684768676758
+  },
   "variants": {
     "fp32": {
       "file": "policy_fp32.onnx",
@@ -10,14 +14,14 @@
       "max_abs_err_rad": 0.0,
       "max_abs_err_deg": 0.0,
       "bench_1_thread": {
-        "mean_ms": 0.1241,
-        "p50_ms": 0.1217,
-        "p95_ms": 0.1335
+        "mean_ms": 0.1266,
+        "p50_ms": 0.1225,
+        "p95_ms": 0.1539
       },
       "bench_4_threads": {
-        "mean_ms": 0.1265,
-        "p50_ms": 0.1237,
-        "p95_ms": 0.1358
+        "mean_ms": 0.1146,
+        "p50_ms": 0.112,
+        "p95_ms": 0.1306
       }
     },
     "fp16": {
@@ -28,14 +32,14 @@
       "max_abs_err_rad": 0.00023455917835235596,
       "max_abs_err_deg": 0.013439250965646339,
       "bench_1_thread": {
-        "mean_ms": 0.1298,
-        "p50_ms": 0.1275,
-        "p95_ms": 0.1407
+        "mean_ms": 0.1302,
+        "p50_ms": 0.1258,
+        "p95_ms": 0.147
       },
       "bench_4_threads": {
-        "mean_ms": 0.1228,
-        "p50_ms": 0.118,
-        "p95_ms": 0.1453
+        "mean_ms": 0.1379,
+        "p50_ms": 0.1348,
+        "p95_ms": 0.1852
       }
     },
     "int8_dynamic": {
@@ -46,14 +50,14 @@
       "max_abs_err_rad": 0.009600073099136353,
       "max_abs_err_deg": 0.5500436715975894,
       "bench_1_thread": {
-        "mean_ms": 0.5195,
-        "p50_ms": 0.5079,
-        "p95_ms": 0.5956
+        "mean_ms": 0.512,
+        "p50_ms": 0.5024,
+        "p95_ms": 0.5694
       },
       "bench_4_threads": {
-        "mean_ms": 0.4779,
+        "mean_ms": 0.486,
         "p50_ms": 0.4684,
-        "p95_ms": 0.5185
+        "p95_ms": 0.5598
       }
     },
     "int8_static": {
@@ -64,14 +68,14 @@
       "max_abs_err_rad": 0.025299862027168274,
       "max_abs_err_deg": 1.4495753164200373,
       "bench_1_thread": {
-        "mean_ms": 0.0725,
-        "p50_ms": 0.0694,
-        "p95_ms": 0.0843
+        "mean_ms": 0.0709,
+        "p50_ms": 0.0682,
+        "p95_ms": 0.0771
       },
       "bench_4_threads": {
-        "mean_ms": 0.1272,
-        "p50_ms": 0.1115,
-        "p95_ms": 0.2166
+        "mean_ms": 0.1157,
+        "p50_ms": 0.1119,
+        "p95_ms": 0.1478
       }
     }
   },

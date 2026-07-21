@@ -83,6 +83,36 @@ class _ObsCalibrationReader(CalibrationDataReader):
         return next(self._it, None)
 
 
+def _verify_frame_layout(obs: np.ndarray, ref_npz: str, fp32_onnx: str) -> dict:
+    """Check `deploy_ref.npz`'s history/frame contract against the captured observations.
+
+    The on-robot loop reconstructs the 3100-dim input by hand, so a wrong field order or a
+    newest-frame-first ring buffer is the most dangerous silent deployment bug there is. Two
+    falsifiable checks, both on real data:
+
+      1. window t+1 must equal window t shifted by exactly one frame (newest LAST);
+      2. the `previous_action` slice of the newest frame at t+1 must equal the network's own
+         output at t -- which pins the field offsets, not just the frame size.
+    """
+    d = np.load(ref_npz, allow_pickle=True)
+    hist_len, frame_dim = int(d["student_history_len"]), int(d["frame_dim"])
+    w = obs.reshape(len(obs), hist_len, frame_dim)
+    shift_err = float(np.abs(w[1:, :-1] - w[:-1, 1:]).max())
+
+    off, cursor = {}, 0
+    for name, width in d["frame_layout"]:
+        off[name] = (cursor, cursor + int(width))
+        cursor += int(width)
+    a0, a1 = off["previous_action"]
+    acts = _run_all(fp32_onnx, obs[:-1])
+    action_err = float(np.abs(w[1:, -1, a0:a1] - acts).max())
+    print(f"[INFO] layout check: history shift err {shift_err:.2e}, previous_action slice "
+          f"[{a0}:{a1}] vs net output err {action_err:.2e}")
+    if shift_err > 1e-6 or action_err > 1e-2:
+        raise SystemExit("deploy_ref.npz's frame/history contract does NOT match the captured data")
+    return {"history_shift_max_err": shift_err, "previous_action_slice_max_err": action_err}
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--onnx", required=True, help="FP32 policy.onnx exported by play.py")
@@ -133,10 +163,20 @@ def main() -> None:
         "int8_static": int8_static,
     }
 
+    ref_npz_src = os.path.join(os.path.dirname(args.onnx), "deploy_ref.npz")
+    layout_check = None
+    if os.path.exists(ref_npz_src):
+        layout_check = _verify_frame_layout(obs, ref_npz_src, fp32)
+
     ref = _run_all(fp32, obs)
     print(f"[INFO] FP32 reference actions: |a| max {np.abs(ref).max():.3f}, mean {np.abs(ref).mean():.3f}")
 
-    report = {"source_onnx": os.path.abspath(args.onnx), "n_obs": int(len(obs)), "variants": {}}
+    report = {
+        "source_onnx": os.path.abspath(args.onnx),
+        "n_obs": int(len(obs)),
+        "layout_check": layout_check,
+        "variants": {},
+    }
     for name, path in variants.items():
         out = _run_all(path, obs).astype(np.float32)
         err = np.abs(out - ref)
