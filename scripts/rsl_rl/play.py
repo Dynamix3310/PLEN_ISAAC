@@ -41,6 +41,23 @@ parser.add_argument(
     help="Write the residual-mode deployment bundle (gait reference table + control constants) as "
     "deploy_ref.npz next to the exported policy.onnx, then exit without entering the play loop.",
 )
+parser.add_argument(
+    "--dump_obs",
+    type=int,
+    default=0,
+    help="Capture this many policy-input observation vectors from the play loop (env 0) and write "
+    "them to obs_sample.npy next to the exported policy.onnx, then exit. These are the exact "
+    "inputs policy.onnx takes, used by quantize_policy.py for parity checks and INT8 calibration.",
+)
+parser.add_argument(
+    "--policy_onnx",
+    type=str,
+    default=None,
+    help="Drive the sim with this exported ONNX actor (any quantize_policy.py variant) instead of "
+    "the PyTorch checkpoint. The checkpoint is still loaded (it builds the env/runner), but every "
+    "action comes from onnxruntime -- this is what validates a DEPLOYMENT artifact, not just a "
+    "training one. Runs one env at a time through the graph, so keep --num_envs small.",
+)
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
@@ -298,16 +315,48 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     dt = env.unwrapped.step_dt
 
+    # the observation container is a dict-like of groups; the TCN actor (and therefore policy.onnx)
+    # eats the flattened `student_history` window, not the 62-dim frame. The normalizer lives inside
+    # the exported graph, so this tensor IS policy.onnx's `obs` input, with no layout assumptions.
+    def _policy_input(o):
+        if hasattr(o, "keys"):
+            return o["student_history"] if "student_history" in o else o["policy"]
+        return o
+
+    onnx_sess = None
+    if args_cli.policy_onnx is not None:
+        import onnxruntime as ort
+
+        onnx_sess = ort.InferenceSession(args_cli.policy_onnx, providers=["CPUExecutionProvider"])
+        onnx_in = onnx_sess.get_inputs()[0]
+        onnx_dtype = np.float16 if onnx_in.type == "tensor(float16)" else np.float32
+        print(f"[INFO] Driving the sim with ONNX actor: {args_cli.policy_onnx} ({onnx_in.type})")
+
     # reset environment
     obs = env.get_observations()
     timestep = 0
+    obs_capture = [] if args_cli.dump_obs > 0 else None
     # simulate environment
     while simulation_app.is_running():
         start_time = time.time()
         # run everything in inference mode
         with torch.inference_mode():
             # agent stepping
-            actions = policy(obs)
+            if obs_capture is not None:
+                obs_capture.append(_policy_input(obs)[0].detach().cpu().numpy().copy())
+                if len(obs_capture) >= args_cli.dump_obs:
+                    out = os.path.join(export_model_dir, "obs_sample.npy")
+                    np.save(out, np.stack(obs_capture))
+                    print(f"[INFO] Wrote {len(obs_capture)} observation samples: {out}")
+                    break
+            if onnx_sess is not None:
+                # one graph call per env: the exported actor has a fixed batch dim of 1, exactly as
+                # the on-robot loop will run it.
+                x = _policy_input(obs).detach().cpu().numpy().astype(onnx_dtype)
+                acts = np.concatenate([onnx_sess.run(None, {onnx_in.name: x[i : i + 1]})[0] for i in range(len(x))])
+                actions = torch.as_tensor(acts, dtype=torch.float32, device=env.unwrapped.device)
+            else:
+                actions = policy(obs)
             # env stepping
             obs, _, dones, _ = env.step(actions)
             # reset recurrent states for episodes that have terminated

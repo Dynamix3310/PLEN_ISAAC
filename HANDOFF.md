@@ -21,6 +21,35 @@ Deep history: `NOTES_INSTALL.md`, `PLAN.md` (11-phase roadmap), `GUI_GUIDE.md`, 
 
 ---
 
+## PHASE 9 DONE sim-side (2026-07-21) — deployment bundle exists for both Pi 5 and Pi 4B
+
+Branch `worktree-phase9-quantize` (worktree `.claude/worktrees/phase9-quantize`, based on
+`worktree-stage1-reward-rebalance`). Deliverable: **`deploy/plen_champion/`** — four ONNX variants of
+champion `model_1800.pt` (fp32 / fp16 / int8_dynamic / int8_static), `deploy_ref.npz`,
+`quantization_report.json`, and a README carrying the full on-robot control-loop spec. Read that
+README before touching deployment; the summary is:
+
+- **Pi 5 (Cortex-A76, ARMv8.2 → native FP16 math + SDOT): ship `policy_fp16.onnx`.** Half the size,
+  max error 0.013° of joint target — an order of magnitude under the servo's own 1.5° backlash.
+- **Pi 4B (Cortex-A72, ARMv8.0 → no FP16 arithmetic, no SDOT): ship `policy_fp32.onnx`.** FP16 buys
+  size only there; INT8 falls back to slow widening paths.
+- `int8_static` was the fastest variant measured but is the ONLY one that changed the gait (1.45°
+  target error; closed-loop speed dipped 0.0211→0.0151 m/s at 80% command). `int8_dynamic` is
+  dominated on both axes — keep only as the calibration-free fallback.
+- Latencies in the report are **x86, not Pi** — they rank variants, they do not predict board
+  numbers. The authoritative measurement is a Phase 10 task on the real boards.
+
+**Two gaps closed on the way:** the champion run dir had no `deploy_ref.npz` (only the dead-end
+3999 run did — its config fields are identical, but the champion's own bundle is now regenerated in
+place), and there was no way to fly an exported artifact instead of a checkpoint. New tooling:
+`scripts/rsl_rl/quantize_policy.py` (quantize + parity on REAL captured observations + benchmark),
+`play.py --dump_obs N` (capture the exact 3100-dim `student_history` inputs policy.onnx eats),
+`play.py --policy_onnx` and `cmd_speed_probe.py --policy_onnx` (drive the sim from the ONNX graph).
+Closed-loop check at 64 envs: every variant matched the torch checkpoint with 0.0% falls.
+
+**GUI verdict on the fp16 artifact is the open item** — a `play.py --policy_onnx policy_fp16.onnx`
+session was launched 2026-07-21; the user's eye is the gate, per this project's standing rule.
+
 ## #1 NEXT ACTION — none open; `model_1800.pt` is the final champion, no DR axes left to try
 
 **v3 (`entropy_coef=0.001`) GUI-verified as a win over both teacher and pre-FT student, and its

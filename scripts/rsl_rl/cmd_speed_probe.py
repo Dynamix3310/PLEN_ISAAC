@@ -21,6 +21,7 @@ parser.add_argument("--task", type=str, default="PLEN-Flat-StudentFT-v0")
 parser.add_argument("--agent", type=str, default="rsl_rl_cfg_entry_point")
 parser.add_argument("--num_envs", type=int, default=64)
 parser.add_argument("--fractions", type=str, default="0.0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0")
+parser.add_argument("--policy_onnx", type=str, default=None, help="drive with this exported ONNX actor instead of the torch checkpoint")
 parser.add_argument("--warmup_steps", type=int, default=150, help="steps to let velocity settle after a command change")
 parser.add_argument("--measure_steps", type=int, default=200, help="steps averaged into the reported speed (~2s @ 100Hz)")
 cli_args.add_rsl_rl_args(parser)
@@ -70,6 +71,23 @@ def main(env_cfg: DirectRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
         policy_nn = runner.alg.policy
     except AttributeError:
         policy_nn = runner.alg.actor_critic
+
+    if args_cli.policy_onnx is not None:
+        # closed-loop evaluation of a DEPLOYMENT artifact (any quantize_policy.py variant): the
+        # checkpoint above still builds the env/runner, but every action now comes out of the
+        # exported graph, one fixed-batch-1 call per env, exactly as the on-robot loop runs it.
+        import numpy as np
+        import onnxruntime as ort
+
+        sess = ort.InferenceSession(args_cli.policy_onnx, providers=["CPUExecutionProvider"])
+        onnx_in = sess.get_inputs()[0]
+        onnx_dtype = np.float16 if onnx_in.type == "tensor(float16)" else np.float32
+        print(f"[cmdspeed] driving with ONNX actor: {args_cli.policy_onnx} ({onnx_in.type})", flush=True)
+
+        def policy(obs):  # noqa: F811 -- deliberate swap of the torch policy for the exported one
+            x = (obs["student_history"] if hasattr(obs, "keys") else obs).detach().cpu().numpy().astype(onnx_dtype)
+            acts = np.concatenate([sess.run(None, {onnx_in.name: x[i : i + 1]})[0] for i in range(len(x))])
+            return torch.as_tensor(acts, dtype=torch.float32, device=env.unwrapped.device)
 
     obs, _ = env.reset()
     print(f"[cmdspeed] cmd_max = {cmd_max:.4f} m/s (command_lin_vel_x_range upper bound)", flush=True)

@@ -73,3 +73,6 @@ tests/
 
 # Docker history
 .isaac-lab-docker-history
+
+# local convenience symlink to the sibling worktree logs (Phase 9 tooling)
+/logs

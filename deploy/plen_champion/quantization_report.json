@@ -1,0 +1,79 @@
+{
+  "source_onnx": "/home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/phase9-quantize/logs/rsl_rl/plen_student_ft/2026-07-20_03-03-32/exported/policy.onnx",
+  "n_obs": 512,
+  "variants": {
+    "fp32": {
+      "file": "policy_fp32.onnx",
+      "size_kb": 624.4,
+      "max_abs_err_action": 0.0,
+      "mean_abs_err_action": 0.0,
+      "max_abs_err_rad": 0.0,
+      "max_abs_err_deg": 0.0,
+      "bench_1_thread": {
+        "mean_ms": 0.1241,
+        "p50_ms": 0.1217,
+        "p95_ms": 0.1335
+      },
+      "bench_4_threads": {
+        "mean_ms": 0.1265,
+        "p50_ms": 0.1237,
+        "p95_ms": 0.1358
+      }
+    },
+    "fp16": {
+      "file": "policy_fp16.onnx",
+      "size_kb": 322.6,
+      "max_abs_err_action": 0.0009382367134094238,
+      "mean_abs_err_action": 0.00015784904826432467,
+      "max_abs_err_rad": 0.00023455917835235596,
+      "max_abs_err_deg": 0.013439250965646339,
+      "bench_1_thread": {
+        "mean_ms": 0.1298,
+        "p50_ms": 0.1275,
+        "p95_ms": 0.1407
+      },
+      "bench_4_threads": {
+        "mean_ms": 0.1228,
+        "p50_ms": 0.118,
+        "p95_ms": 0.1453
+      }
+    },
+    "int8_dynamic": {
+      "file": "policy_int8_dynamic.onnx",
+      "size_kb": 202.6,
+      "max_abs_err_action": 0.03840029239654541,
+      "mean_abs_err_action": 0.0051085250452160835,
+      "max_abs_err_rad": 0.009600073099136353,
+      "max_abs_err_deg": 0.5500436715975894,
+      "bench_1_thread": {
+        "mean_ms": 0.5195,
+        "p50_ms": 0.5079,
+        "p95_ms": 0.5956
+      },
+      "bench_4_threads": {
+        "mean_ms": 0.4779,
+        "p50_ms": 0.4684,
+        "p95_ms": 0.5185
+      }
+    },
+    "int8_static": {
+      "file": "policy_int8_static.onnx",
+      "size_kb": 219.5,
+      "max_abs_err_action": 0.1011994481086731,
+      "mean_abs_err_action": 0.015939975157380104,
+      "max_abs_err_rad": 0.025299862027168274,
+      "max_abs_err_deg": 1.4495753164200373,
+      "bench_1_thread": {
+        "mean_ms": 0.0725,
+        "p50_ms": 0.0694,
+        "p95_ms": 0.0843
+      },
+      "bench_4_threads": {
+        "mean_ms": 0.1272,
+        "p50_ms": 0.1115,
+        "p95_ms": 0.2166
+      }
+    }
+  },
+  "notes": "Latencies measured on this x86 development box, NOT on a Pi -- they rank the variants but do not predict board numbers. Pi 5 (Cortex-A76, ARMv8.2) has native FP16 math and SDOT, so fp16/int8_static can genuinely speed up there; Pi 4B (Cortex-A72, ARMv8.0) has neither, so fp32 is the expected best there and fp16 buys size only. Re-measure on both boards in Phase 10. Control period is 10.0 ms -- inference must stay well under it."
+}

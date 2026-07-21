@@ -197,7 +197,16 @@ smoke (needs GPU), then the real distill run against the winning stage-2 teacher
 
 ---
 
-## Phase 9 — ONNX export + quantization
+## Phase 9 — ONNX export + quantization — ✅ SIM-SIDE DONE (2026-07-21), board latency still owed
+
+Bundle for champion `model_1800.pt`: `deploy/plen_champion/` (fp32 / fp16 / int8_dynamic /
+int8_static + `deploy_ref.npz` + `quantization_report.json` + a README with the control-loop spec
+and the per-board pick: **Pi 5 → fp16, Pi 4B → fp32**). Tooling:
+`scripts/rsl_rl/quantize_policy.py`, plus `--dump_obs` / `--policy_onnx` on `play.py` and
+`--policy_onnx` on `cmd_speed_probe.py` so a DEPLOYMENT artifact can be flown in closed loop.
+Accuracy vs fp32 on 512 real observations: fp16 0.013° of joint target, int8_static 1.45°.
+Closed-loop speed/fall parity with the torch checkpoint for every variant. **The remaining gate is
+the authoritative on-board latency measurement, which belongs to Phase 10.**
 
 **Goal**: Export the final Phase 8 student to ONNX, quantize for **Raspberry Pi 5** CPU (not Pi 4B, despite what the paper says throughout — see Context above), target <20ms end-to-end latency.
 
