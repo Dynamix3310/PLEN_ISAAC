@@ -213,6 +213,12 @@ class PlenIssacEnvCfg(DirectRLEnvCfg):
     # physics substeps (dt=1ms at 1000 Hz sim, so 1 substep = 1ms), applied to the target joint
     # position signal before the EMA filter (see _apply_action in plen_issac_env.py).
     system_delay_max_steps = 10
+    # Lower bound of that sampling range. Training leaves it at 0; setting min == max pins every env
+    # to one fixed delay, which is what the UNO Q evaluation needs: the pipelined bridge design
+    # (deploy/HARDWARE_UNOQ.md section 3.3) adds a whole control cycle of latency on top of the
+    # servo delay this term already models, so the question is whether the gait survives a fixed
+    # 15-20 ms rather than the trained [0, 10] ms.
+    system_delay_min_steps = 0
 
     # action processing
     action_scale = 0.25  # [rad], scales raw policy output before adding to default joint pos.

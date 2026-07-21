@@ -817,7 +817,8 @@ class PlenIssacEnv(DirectRLEnv):
             *self.cfg.bias_imu_gyro_range, (num_reset, 3, 3), self.device
         )
         self._delay_steps[env_ids] = torch.randint(
-            0, self.cfg.system_delay_max_steps + 1, (num_reset,), device=self.device
+            self.cfg.system_delay_min_steps, self.cfg.system_delay_max_steps + 1,
+            (num_reset,), device=self.device
         )
         self._delay_buffer[env_ids] = self._default_leg_joint_pos[env_ids].unsqueeze(1)
 
