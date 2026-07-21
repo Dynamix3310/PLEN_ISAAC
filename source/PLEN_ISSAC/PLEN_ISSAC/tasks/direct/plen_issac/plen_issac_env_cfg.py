@@ -84,6 +84,13 @@ class EventCfg:
             # v11 (2026-07-17) ramped to 0.02 together with mass+push and regressed; v12 rolls back
             # to 0.01 (one-DR-axis-at-a-time, push first -- COM's turn last, it was the axis stage-1
             # found most spawn-lethal).
+            # 2026-07-21: push (0.2N/0.008) and mass (0.1) both already consolidated into the FT v3
+            # champion model_1800.pt (confirmed via its own run params, not a fresh test) -- COM was
+            # the one remaining un-ramped axis. Tried 0.01 -> 0.02 (resumed from the champion, 2000
+            # iters, same one-axis-at-a-time protocol): peaked mid-run then declined, and a fixed-cmd
+            # GUI A/B of the peak checkpoint vs model_1800.pt lost ("same speed, more shake") --
+            # reverted back to 0.01. model_1800.pt remains champion; push/mass/COM have all now been
+            # tried at their Table-IV-equivalent ceilings for this lineage, no further ramp queued.
             "com_range": {"x": (-0.01, 0.01), "y": (-0.01, 0.01), "z": (-0.01, 0.01)},
         },
     )

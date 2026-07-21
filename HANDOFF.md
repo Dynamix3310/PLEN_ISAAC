@@ -1,29 +1,63 @@
 # Session handoff — read this first
 
-Last updated **2026-07-20**. Phase 6 (teacher) and Phase 7 (student distillation) **fully
+Last updated **2026-07-21**. Phase 6 (teacher) and Phase 7 (student distillation) **fully
 consolidated**. **Phase 8 (PPO fine-tune) v3 (`entropy_coef=0.001`) is a GUI-VERIFIED WIN** — first
 FT config to beat both the teacher and the pre-FT student. Launched, ran to iter 1800/4000, killed
 mid-run for a GUI spot-check (numeric gates were ambiguous — see record below), user verdict on
 `model_1800.pt`: **"looks better than ever, walks faster than teacher and student, still shaking
 but not affecting balance"**, confirmed again on direct A/B against teacher `model_8400` and student
-`model_1799`: **"better than teacher and student (faster and more stable)."** Training is currently
-**PAUSED** at iter 1800 (process killed for the GUI check, not crashed) — next action is to decide
-whether to resume to the full 4000-iter budget or treat `model_1800.pt` as the new champion as-is.
+`model_1799`: **"better than teacher and student (faster and more stable)."**
+
+**RESOLVED (2026-07-21): run WAS resumed to the full 4000-iter budget** (run dir
+`logs/rsl_rl/plen_student_ft/2026-07-20_04-55-09/`, final `model_3999.pt`, completed 2026-07-20
+06:32). Scalars looked like further improvement (`mean_reward` -27→68, `mean_episode_length`
+18.6→735, `forward_progress` 0.002→0.081 across the resume) but the **GUI A/B verdict: "1800 比 3999
+好" (1800 better than 3999)** — more training made the numbers look better and the gait look worse.
+**`model_1800.pt` stays the champion. `model_3999.pt` is a confirmed dead end — no further action
+needed on it.** Once again: GUI is the verdict, not scalars (same lesson as v6-v9 / Phase 7).
 Deep history: `NOTES_INSTALL.md`, `PLAN.md` (11-phase roadmap), `GUI_GUIDE.md`, `PHASE7_DESIGN.md`,
 `PHASE8_DESIGN.md`. Auto-memory: `~/.claude/projects/-home-dynamix-ws-PLEN-ISAAC/memory/` (read
 `phase-status-plen.md`).
 
 ---
 
-## #1 NEXT ACTION — decide: resume v3 to iter 4000, or stop and promote `model_1800.pt`
+## #1 NEXT ACTION — none open; `model_1800.pt` is the final champion, no DR axes left to try
 
-**v3 (`entropy_coef=0.001`) GUI-verified as a win over both teacher and pre-FT student — see result
-box above.** Run dir `logs/rsl_rl/plen_student_ft/2026-07-20_03-03-32/`, resumed from
-`00_init/model_0.pt` (fresh optimizer, iter 0), killed at **iter 1800/4000** for the GUI check —
-process is dead, not crashed, GPU is free. To resume: same launch command below but
-`--resume --load_run 2026-07-20_03-03-32 --checkpoint model_1800.pt` (real resume this time, takes
-the `load_state_dict → True` branch, optimizer restored) — **do NOT `--load_run 00_init` again**,
-that would restart from iter 0 and throw away this progress.
+**v3 (`entropy_coef=0.001`) GUI-verified as a win over both teacher and pre-FT student, and its
+resume-to-completion (`model_3999.pt`) GUI-verified WORSE than `model_1800.pt` — see result box
+above.** Run dir `logs/rsl_rl/plen_student_ft/2026-07-20_03-03-32/` (paused-at-1800 run) /
+`2026-07-20_04-55-09/` (resumed-to-3999 run). `model_1800.pt` is the final answer for this
+lineage — do not resume `model_3999.pt` further or chase it. If a future session wants to keep
+consolidating from here, resume from **`model_1800.pt`**, not `model_3999.pt`.
+
+**COM ramp (2026-07-21) also tried and also lost the GUI verdict.** Discovered first that "mass DR
+untested at 0.1" was stale — `mass_distribution_params` lives in the shared base env cfg and was
+already `(0.0, 0.1)` during `model_1800.pt`'s own actual training (confirmed via its recorded
+`params/env.yaml`), so push and mass were BOTH already consolidated into the champion. COM
+(`±0.01`) was the one real remaining axis; ramped to `±0.02`, resumed from `model_1800.pt`, 2000
+iters (dir `2026-07-21_11-41-31` → resumed after a mid-run process kill → `2026-07-21_12-06-04`,
+final `model_3799.pt`). Peaked at iter 2700 (reward 95.7, gait_imitation 3.88, contact_state 1.57)
+then declined for the last ~1000 iters to reward -20.3 by the end — user chose to let it ride
+rather than kill early. Fixed-cmd GUI A/B (same command for both, via new `cmd_compare_gui.py`) of
+the peak checkpoint `model_2700.pt` vs `model_1800.pt`: **"1800 walks same speed but less shake
+than 2700, both still good."** Net: not an improvement. **`model_1800.pt` stays champion. Push,
+mass, and COM have all now been tried at their Table-IV-equivalent ceilings for this lineage — no
+further DR-axis ramp is queued.** Next real next-steps are outside this training lineage: hardware
+deployment prep (a `deploy_ref.npz` bundle now exists for `model_1800.pt`, see exported/ under its
+run dir) or Track 2 (18-DOF+terrain, separate worktree).
+
+**Reusable tooling added this session:** `scripts/rsl_rl/cmd_speed_probe.py` (headless closed-loop
+command-tracking sweep across fractions 0.0-1.0, reports real achieved speed + fall-step % per
+level — useful any time a "does the policy actually speed up with higher commands" question comes
+up) and `scripts/rsl_rl/cmd_compare_gui.py` (GUI, splits envs into groups each pinned to a
+fixed/different command fraction, for a visually controlled A/B instead of play.py's default
+per-env-random-command sampling).
+
+**Ops gotcha from this session:** a background training process was silently killed mid-run (no
+traceback, no OOM — GPU went fully idle) coinciding with an unrelated session-level hiccup that
+also dropped active `Monitor` tasks. If this happens again: check `pgrep -af train.py` — if it's
+gone with no error in the log, just resume from the last autosaved checkpoint (saved every 50
+iters), don't assume the run itself failed.
 
 **Numeric gates were ambiguous at the point of the kill** (this is why it was a GUI call, not an
 auto-continue): at iter 300 `gait_imitation`/`contact_state` were 3.34/1.34 (strong), dipped at 800
