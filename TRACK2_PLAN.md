@@ -1,195 +1,821 @@
-# Track 2 — full-body 18-DOF + terrain (slopes 5°–15°, varied friction, rough ground) + high-fidelity MG90S + natural gait @ 2–3 cm/s: parallel-branch master plan
+# Track 2 — the ordered runbook. READ THIS FIRST; you should need no other file.
 
-> **For the implementing model.** This is a MASTER plan for a **parallel research branch ("Track 2")** that must NEVER touch the main line (PLAN.md Phases 8→11 → Pi 5 deploy). Hard guardrails, all phases:
-> - **Zero edits to any existing file.** No changes to `tasks/direct/plen_issac/`, `scripts/`, `PLAN.md`, `HANDOFF.md`, or any main-line file. Track 2 is additive-only: new sibling package + new docs + (later) new worktree.
-> - **No GPU runs without explicit user go.** Standing rule: any GPU run >15–20 min needs user sign-off first. One RTX 4060 Laptop (8 GB) serves both tracks — **never train Track 2 while a main-line run is alive** (`nvidia-smi` + check for a live `train.py` pid first).
-> - **Do NOT commit or push.** User commits at milestones and pushes manually; agents never push.
-> - **Never `--resume` across track boundaries** or across any obs/action/actuator-model change (except the one explicitly allowed T2-P1→T2-P2 hop, D5).
-> - **GUI is the verdict, not the scalars.** Every training phase ends with a `play.py` GUI session (DISPLAY=:0, non-headless) and a user verdict before the phase is called done.
-> - Read `HANDOFF.md` and `PLAN.md` first. Doc dated 2026-07-19, verified against worktree `stage1-reward-rebalance` @ `1cf98d2`; machine facts marked (dated) go stale — re-verify them.
+**Version 2, written 2026-07-28.** Supersedes v1 (archived at `docs/track2/archive/TRACK2_PLAN_v1.md`).
+v1's phase plan (T2-P0..P7) is **void** — see "Why v2 exists" below.
 
----
-
-## 中文摘要（給使用者）
-
-Track 2 是與主線（Phase 8→11、Pi 5 部署）**平行**的第二分支，7 個目標對應如下：
-
-| 目標 | 對應階段 |
-|---|---|
-| 18 DOF（解鎖 6 個手臂關節，機器人本來就有 18 個旋轉關節） | T2-P1 |
-| 更真實 MG90S 模擬（力矩-轉速曲線、50 Hz 保持、量化、電壓衰減） | T2-P2 |
-| 坡度 5°–15° | T2-P3 |
-| 不同材質/摩擦力表面 + 凹凸不平地形 | T2-P4 |
-| 秒速 2–3 公分 + 步伐更自然（含手臂擺動） | T2-P5 |
-| 蒸餾→微調→ONNX→Pi 5（沿用主線工具鏈） | T2-P6/P7 |
-
-隔離原則：**只新增檔案**（新兄弟套件 `plen_track2/`、新 worktree），絕不改主線任何檔；GPU 一次只跑一條線；checkpoint 兩線永不互相 `--resume`。每階段結束都要 GUI 人工判定。
-
-Git 策略（你的指示）：Track 2 全部活在獨立分支 **`worktree-track2`**（worktree `.claude/worktrees/track2`，2026-07-19 已建，基底 = `worktree-stage1-reward-rebalance` @ `1cf98d2`）；commit 只在里程碑、只進此分支；**等全部訓練成功（T2-P7 完成＋你最終判定）才由你手動 merge 回 `master`**，在那之前 master 上看不到 Track 2 任何東西。
+Work the stages **in order**. Each has a gate that must pass before the next begins. `TRACK2_LOG.md` is
+the dated journal: every deviation from this file gets an entry there, and this file is edited only to
+record a decision, never to rewrite history.
 
 ---
 
-## Git branch strategy (user directive, 2026-07-19)
-
-- **All Track 2 work lives on branch `worktree-track2`** (worktree `.claude/worktrees/track2`), created 2026-07-19 from `worktree-stage1-reward-rebalance` @ `1cf98d2` (that base carries the distill/FT stack, which `master` does not). This plan file itself lives on that branch.
-- **Commits**: milestone-only, on `worktree-track2` EXCLUSIVELY. Never commit Track 2 changes to `master` or to the stage1 branch. Agents never push; the user pushes manually.
-- **Merge to `master` ONLY at the end**: after T2-P7 is complete AND the user declares the whole track trained successfully (final GUI/hardware verdict). The user performs that merge + push manually. Until then, nothing of Track 2 appears on `master`.
-- **Picking up main-line progress**: the stage1 branch will keep moving (Phase 8 outcome, later fixes) and will merge to `master` on its own schedule. If Track 2 needs those updates, merge `worktree-stage1-reward-rebalance` (or `master`) INTO `worktree-track2` — only between phases, never mid-training-run, and only with user go. Because Track 2 is additive-only (new files, zero edits to shared files), such merges — and the final merge to `master` — are conflict-free by construction; keep it that way.
-
----
-
-## Context
-
-Main line status (2026-07-19): teacher champion = v13 `model_8400.pt`; Phase 7 TCN distillation done (v2 `model_1799.pt`); **Phase 8 student PPO fine-tune is TRAINING right now** (pid 69980, `plen_student_ft/2026-07-19_02-38-45`, 6000 iters, ETA ~4 h from launch — dated fact). Main line continues per `PLAN.md` Phases 8→9 (ONNX + quantization for Pi 5) →10 (ROS 2) →11 (validation). Track 2 must not slow or destabilize that.
-
-Track 2 adds genuinely NEW scope, none of it in `PLAN.md` except MG90S fidelity (which extends PLAN.md Phase 5a/5b): full-body 18-DOF control, terrain (slopes/rough/friction variety), gait naturalness, and a low-speed 2–3 cm/s target (the robot's realistic hardware speed scale; the raw open-loop reference measured ~2.7 cm/s, `HANDOFF.md:280`).
-
-Robot ground truth: the PLEN2 model has **18 revolute joints — 12 legs (currently the whole action space) + 6 arms (simulated but locked stiff)**; the head joint is `fixed` in the URDF. "18 DOF" therefore means **adding the 6 existing arm joints to the action space** — no URDF/USD edit is needed (arm joints are already revolute and already simulated; the USD is regenerated from `urdf/plen.urdf` by `scripts/tools/convert_urdf.py` and is gitignored).
-
-Architecture to reuse (proven on main line): residual action space around the official PLEN2 reference gait (v10 breakthrough), RND+PPO privileged teacher → TCN belief-encoder student distillation → asymmetric-critic PPO fine-tune → TorchScript/ONNX export + `deploy_ref.npz` controller contract.
-
----
-
-## Isolation contract (hard rules, all sessions)
-
-1. **Code home**: new sibling package `source/PLEN_ISSAC/PLEN_ISSAC/tasks/direct/plen_track2/` (note: package name really is `PLEN_ISSAC`, double-S). `tasks/__init__.py` auto-imports any sibling package (`import_packages`, blacklist only `utils`/`.mdp`) — **no registry file to edit, no existing file touched.**
-2. **Task IDs**: `PLEN-Track2-Flat-v0`, `PLEN-Track2-Terrain-v0`, `PLEN-Track2-Distill-v0`, `PLEN-Track2-StudentFT-v0`. Never reuse main-line IDs.
-3. **Worktree/branch**: ALREADY CREATED (2026-07-19) — branch `worktree-track2`, worktree `.claude/worktrees/track2`, base `worktree-stage1-reward-rebalance` @ `1cf98d2` (that branch holds the distill/FT stack — master does NOT have it). Work there; see "Git branch strategy" above. Never edit files inside the `stage1-reward-rebalance` worktree (a live training run may be executing from it).
-4. **Logs/experiments**: keep the STOCK experiment names (`plen_teacher`, `plen_student`, `plen_student_ft`) — required because `train.py:177-185` hardcodes the distill teacher-checkpoint root to `logs/rsl_rl/plen_teacher` (verified fact #12). Isolation comes from the worktree: `train.py` builds log paths CWD-relative (`train.py:145`), so runs launched from the track2 worktree land in `<track2-worktree>/logs/rsl_rl/...`, fully separate from main-line logs. TensorBoard disambiguates via logdir_spec labels (e.g. `t2_teacher:<track2>/logs/rsl_rl/plen_teacher`).
-5. **PYTHONPATH trap**: the editable `PLEN_ISSAC` install points at the MAIN checkout. Every Track 2 launch must `cd` into the track2 worktree AND `export PYTHONPATH=<track2-worktree>/source/PLEN_ISSAC:$PYTHONPATH`, then verify `params/env.yaml` in the fresh run dir shows track2 values (e.g. `action_space: 18`). Silent stale-code runs are the #1 footgun.
-6. **Checkpoint hygiene**: Track 2 checkpoints are dimension-incompatible with main line (obs/action sizes differ). Never `--resume` across tracks; never point `play.py --task PLEN-Track2-*` at a main-line checkpoint or vice versa.
-7. **GPU exclusivity**: 8 GB total; a 1024-env run holds ~4.9 GB. Before any Track 2 GPU launch: `nvidia-smi` shows no live training pid, and user has approved.
-
----
-
-## Verified recon facts (do not re-derive; cite = worktree `stage1-reward-rebalance` @ 1cf98d2)
-
-1. **Registration**: single `gym.register("PLEN-Flat-Direct-v0")` at `tasks/direct/plen_issac/__init__.py:15-23`; auto-discovery via `import_packages` at `tasks/__init__.py:12-17`. New sibling package self-registers with zero edits.
-2. **Actuators**: `ImplicitActuatorCfg` only, repo-wide. Legs (`assets/plen.py:38-72`): `effort_limit_sim=0.18`, `velocity_limit_sim=10.5`, `stiffness=20.0`, `damping=0.05`. Arms (`assets/plen.py:76-89`): same limits, `stiffness=50.0`, `damping=1.0` (held locked at zero). No `armature`/`friction` set. No `DCMotorCfg`/`DelayedPDActuatorCfg`/ActuatorNet anywhere.
-3. **Joints**: 18 revolute total. Legs 12 (action space), names at `assets/plen.py:39-52`: `rb_servo_r_hip, r_hip_r_thigh, r_thigh_r_knee, r_knee_r_shin, r_shin_r_ankle, r_ankle_r_foot` + `l_*` mirrors. Arms 6 at `assets/plen.py:77-84`: `torso_r_shoulder, r_shoulder_rs_servo, re_servo_r_elbow` + `l_*` mirrors. Head fixed. `init_state pos=(0,0,0.16)`, all joints 0 (`plen.py:125-129`). Self-collisions OFF deliberately (`plen.py:115`).
-4. **Env core** (`plen_issac_env_cfg.py`): `action_space=12` (:122), `observation_space=62` (:126), `state_space=114` = 62 proprio + 52 privileged (:134), `decimation=10` (:119), sim `dt=1/1000` (:137) → 100 Hz policy, `episode_length_s=20.0` (:120), `num_envs=256` default, `env_spacing=2.5` (:162).
-5. **Residual action mechanics** (`plen_issac_env.py:340-366`): `target = default + amp_eff·ref(phase) + action_scale·action`, `action_scale=0.25` (cfg:192), `residual_mode=True` (cfg:417). Ref table (160,12) built from `motions/46_Walk_Forward.json` frames 2-7 (`env.py:163-291`), sampled by `_sample_ref` (:293-305). Amplitude scales with `|cmd_vx|/imitation_full_speed`, `imitation_full_speed=0.04` (cfg:382). Gains: `ref_sagittal_gain=1.4` (:386), `ref_ankle_pushoff=0.15` (:393), `ref_hip_yaw_amp=0.15` (:400), `gait_cycle_time_s=1.58` (:256), `ref_amp_ramp_s=1.0` (:418).
-6. **Action pipeline** (`env.py:368-391`): delay buffer → EMA (`ema_alpha=0.6`, cfg:199) → MG90S proxy (`actuators/mg90s_proxy.py`, backlash `deadband_rad=0.0262` + slew limit, cfg:210) → `set_joint_position_target(..., joint_ids=self._leg_dof_idx)`.
-7. **Obs** (`env.py:416-514`): policy 62 = commands(3) + gait clock sin/cos(2) + torso accel/gyro/proj-gravity(9) + joint_pos_rel(12) + joint_vel(12) + last_actions(12) + foot IMUs(12); per-step noise + per-episode bias (cfg:175-184). Privileged 52 = noiseless joints, `root_lin_vel_b`, gravity, push wrench, feet contact forces/flags/target-flags, added mass, COM disp, friction, restitution. **No height scan by design** (cfg:131-133).
-8. **Rewards** (cfg:268-348; computed `env.py:516-740`): 26 terms; keystones `rew_forward_progress=35.0`, `rew_gait_imitation=8.0`, `rew_alive=4.0`, `rew_lin_vel_tracking=2.0`, `rew_feet_air_time=2.0` (thr 0.2 s), `rew_contact_state=1.5`, `rew_termination=-30.0`, smoothness/rate `-0.004` each, `rew_swing_contact=-2.0`, `rew_hip_yaw=-2.0`, feet/knee distance `-2.0` each.
-9. **Commands & curriculum**: `command_lin_vel_x_range=(0.0,0.05)` (cfg:217), vy ±0.02, wz ±0.5 (:232-233); resampled per episode reset (`env.py:812-821`) scaled by hand-rolled per-env `_cmd_scale` curriculum (`env.py:799-810`; init 0.5, up ×1.25, down ×0.9, min 0.05, cap 1.0), logged `Curriculum/mean_cmd_scale` (:897).
-10. **DR events** (cfg:27-111, custom fns `mdp/events.py`): robot-side physics material static (0.4,1.0) / dynamic (0.3,0.9) / restitution (0,0.1); base mass +(0,0.05) kg; COM ±0.01 m; PD gains ×(0.9,1.1) stiffness, ×(0.5,1.5) damping; pushes every 2-5 s ±0.1 N / ±0.004 Nm. Sensor noise + system delay in-code (cfg:175-189, `env.py:783-797`).
-11. **Terrain**: flat only — `spawn_ground_plane` (`env.py:153`). No `TerrainImporterCfg`/`TerrainGeneratorCfg` usage repo-wide. Terminations (`env.py:742-766`): timeout; tilt >45° (cfg:251); torso contact >1 N; ref_deviation >3.0 after 10-step grace.
-12. **Distill/FT stack** (THIS worktree only, not on master): `agents/tcn_student_teacher.py` — `CausalTCNEncoder` (4 dilated Conv1d, ch 64, k5, dil 1/2/4/8, receptive 61 ≥ history 50, embed 64); `TCNStudentNet` head `cat(frame 62, belief 64)=126 →(256,128)→ 12`, recon decoder `64→128→52`; flat student obs = `history_len(50) × frame_dim(62) = 3100`. `StudentTeacherTCN` (distill) + `PlenDistillation` (DAgger-BC + recon MSE on `critic[62:114]`) + `TCNActorCritic` (FT: actor=TCN, critic=stock [512,256,128] on 114). Registered by `register_with_rsl_rl()` injection (no rsl-rl fork). **`train.py:177-185` hardcodes distill teacher root to `logs/rsl_rl/plen_teacher`.** `make_student_ft_init.py` merges student actor + teacher critic (`--std 0.2`, out `plen_student_ft/00_init/model_0.pt`).
-13. **Export/deploy contract**: `play.py` auto-exports `policy.pt` + `policy.onnx` (opset 18); TCN nets routed to `_export_tcn_policy_as_onnx` (`play.py:91`, input `zeros(1, history_len·frame_dim)`); `--dump_ref` writes `deploy_ref.npz` (ref table n×12, leg joint order, default pose, action_scale, amp/clock/EMA rules, deadbands, history dims). On-robot runtime does not exist yet (no onnxruntime/PCA9685/serial code anywhere).
-14. **PPO teacher agent** (`agents/rsl_rl_ppo_cfg.py`): [512,256,128] elu actor+critic, `init_noise_std=0.5`, `entropy_coef=0.001`, lr 1e-3 adaptive (kl 0.01), RND weight 0.3, `num_steps_per_env=24`, experiment `plen_teacher`. Distill cfg: lr 1e-3, epochs 1, gradient_length 15, recon_coef 0.5, experiment `plen_student`. FT cfg: `init_noise_std=0.2`, `entropy_coef=0.002`, lr 3e-4 adaptive, RND off, experiment `plen_student_ft`.
-15. **Ops recipe** (every Isaac invocation):
-    ```bash
-    source ~/miniforge3/etc/profile.d/conda.sh && conda activate env_isaaclab
-    export TMPDIR=~/pip_tmp OMNI_KIT_ACCEPT_EULA=Y LD_LIBRARY_PATH=~/isaac_compat_libs:$LD_LIBRARY_PATH
-    ```
-    `--device cuda`; nohup pattern `nohup python -u scripts/rsl_rl/train.py ... > ~/isaac_logs/<name>.log 2>&1 &`; checkpoints land CWD-relative; TensorBoard :6006 must stay up (relaunch with track2 logdirs added). GUI plays: DISPLAY=:0, non-headless.
-16. **Machine (dated 2026-07-19)**: RTX 4060 Laptop 8 GB; 1024 envs ≈ 4.9 GB; desktop ~0.5 GB. Champion baselines for A/B: teacher v13 `logs/rsl_rl/plen_teacher/2026-07-17_21-28-46/model_8400.pt`, student v2 `logs/rsl_rl/plen_student/2026-07-18_21-53-41/model_1799.pt` (paths relative to the stage1 worktree).
-
----
-
-## Design decisions (already made — implement, don't re-litigate)
-
-- **D1 — Fork & package.** Branch `worktree-track2` from `worktree-stage1-reward-rebalance` HEAD (captures distill/FT stack). New package `tasks/direct/plen_track2/`: **copy** `plen_issac_env.py` → `plen_track2_env.py` and `plen_issac_env_cfg.py` → `plen_track2_env_cfg.py` (rename classes `PlenTrack2Env`/`PlenTrack2EnvCfg`; full copy, not subclass — the two tracks must be free to diverge without coupling), plus own `mdp/events.py` copy and own `agents/` cfgs. **Import** (don't copy) stable shared bits: `..plen_issac.assets.plen` (`PLEN_CFG`, customized via `.replace()`), `..plen_issac.actuators.mg90s_proxy`, and the same `motions/46_Walk_Forward.json`.
-- **D2 — 18-DOF action order (deploy contract).** `action[0:12]` = existing leg order exactly as `assets/plen.py:39-52`; `action[12:18]` = arms in `assets/plen.py:77-84` order (`torso_r_shoulder, r_shoulder_rs_servo, re_servo_r_elbow, torso_l_shoulder, l_shoulder_ls_servo, le_servo_l_elbow` — verify exact strings at implementation). This order is frozen for the life of Track 2 and goes into `deploy_ref.npz` v2.
-- **D3 — Arm actuation params.** Arms are the same MG90S hardware → in track2 assets, `PLEN_CFG.replace()` the arm group to leg-like values: stiffness 20.0, damping 0.05, effort 0.18, velocity 10.5 (was 50/1.0 locked). Same MG90S proxy + delay + EMA path as legs (buffers sized by action dim → automatic at 18).
-- **D4 — Arm reference & authority.** Ref table extends (160,12)→(160,18): legs = existing table unchanged; **shoulder-pitch joints get a ±0.12 rad sinusoid at the gait frequency, phase-opposed to the same-side hip pitch** (natural counter-swing); elbow/second shoulder joints ref = 0. Per-joint action scale replaces scalar `action_scale`: legs 0.25, arms 0.15 (lower residual authority). Dedicated arm posture penalty (quadratic from default) weight −0.5 initial. Fallback if arms destabilize training: zero arm ref + posture penalty ×2 (arms become near-frozen but still learned).
-- **D5 — Dims & resume rules.** Expected dims (recount in code, assert in smoke test — do NOT hardcode blindly): policy obs 62+18=**80** (+6 pos, +6 vel, +6 last-action), privileged 52+12=**64** → state 144; from T2-P3 privileged also gains 8 height samples → 72 → state 152. TCN `frame_dim` becomes 80 (history 50 → flat 4000); recon target dim = privileged block width of the phase it's trained in. All Track 2 training **from scratch**, one exception: T2-P2 MAY warm-start from the T2-P1 final checkpoint (identical dims, only actuator model changed); everything else is fresh.
-- **D6 — MG90S fidelity v2 stack (T2-P2).** Replace `ImplicitActuatorCfg` with **`DCMotorCfg`** for all 18 joints: `saturation_effort=0.19`, `effort_limit=0.18`, `velocity_limit=11.0`, stiffness 20.0, damping 0.05 (re-tune damping first if explicit-PD at dt=1 ms rings — see risks). Add: **50 Hz zero-order hold** on position targets (update target every 2nd policy step, per-env random phase offset — models the 20 ms servo PWM frame); **target quantization to 0.01 rad** (~PCA9685 pulse LSB); **torque-derate DR** ×(0.8,1.0) per episode (battery sag); **armature=2e-5** kg·m² initial guess for geartrain reflected inertia (tune); **joint friction DR** (0.003,0.02) Nm; widen command-delay randomization to 0–30 ms; keep backlash proxy (randomize deadband ×(0.5,1.5)). PLAN.md Phase 5b (real bench system-ID → fitted params or ActuatorNet) stays hardware-gated and later replaces these guesses — leave a single `MG90S_PARAMS` dataclass so the swap is one edit.
-- **D7 — Terrain system (T2-P3/P4).** Replace `spawn_ground_plane` with `TerrainImporterCfg` + `TerrainGeneratorCfg`, **scaled to PLEN size** (0.16 m hip height — Isaac Lab defaults are ANYmal-scale, ÷~5): sub-terrain `size=(1.0, 1.0)` m, `border_width=0.5`, `horizontal_scale=0.02`, `vertical_scale=0.001`, 10 rows (difficulty levels) × columns = {flat, pyramid-slope up, pyramid-slope down, random-rough} (+discrete obstacles as a stretch column in T2-P4). Slope difficulty: tan 0.087 (5°) → tan 0.268 (15°) across rows. Rough noise amplitude 0.002 → 0.010 m across rows, `noise_step=0.002`. Env origins come from the terrain importer (drop `env_spacing` grid). Robot contact sensors already `activate_contact_sensors=True` — verify feet contacts fire on the mesh in smoke test.
-- **D8 — Terrain curriculum, NOT distance-based.** At 2–3 cm/s a 20 s episode covers ≤0.6 m — stock walked-distance promotion can never trigger. Hand-roll per-env terrain level (mirror the `_cmd_scale` idiom, `env.py:799-810`): promote when episode mean velocity-tracking reward ratio ≥0.7 AND no fall; demote on tilt/torso-contact termination. Log `Curriculum/mean_terrain_level`.
-- **D9 — Blind policy, privileged terrain.** Policy obs stays proprioception-only (deploy has no exteroception). From T2-P3, critic/privileged block adds an **8-point height scan around the feet** (RayCaster, critic-only; 2×4 grid under each foot's ground projection). The TCN recon head then forces the student belief to infer terrain from proprio history — exactly the existing belief-encoder paradigm extended to terrain.
-- **D10 — Materials/friction.** One terrain mesh = one ground material, so "different materials" is realized robot-side (contact response is the pair combine): widen the existing custom material event to static (0.2,1.2), dynamic (0.15,1.0), restitution (0.0,0.3), still tracked into privileged obs. Document this limitation honestly in the design doc. Optional stretch (T2-P4): duplicate terrain importer per material zone — only if the simple approach measurably fails.
-- **D11 — Speed target.** Keep training command range vx (0.0,0.05) + existing cmd curriculum (breadth helps robustness), but the **acceptance gate is fixed-command closed-loop eval at vx=0.02 and 0.03 m/s**: measured base displacement ÷ time over ≥15 s × ≥5 episodes, tracking RMSE <0.01 m/s. **Open-loop gait-probe velocity numbers are inadmissible as evidence** (falling contaminates them — standing project rule).
-- **D12 — Natural-gait acceptance metrics** (T2-P5 gate, alongside the user's GUI verdict which remains final): L/R feet air-time asymmetry <20%; duty factor 0.55–0.70; stance-foot slip reward near zero; visible arm counter-swing ≤0.15 rad amplitude; base pitch oscillation <5° peak-to-peak. No AMP/adversarial imitation — out of scope, the keyframe reference + shaping suffices.
-- **D13 — Distill/FT/export reuse.** `tcn_student_teacher.py` classes are dimension-parameterized — reuse them unmodified from track2 agent cfgs (`frame_dim=80`, recon dim = privileged width). Same `make_student_ft_init.py` flow (pass explicit `--teacher`/`--student` paths). Same `play.py` export path (TCN ONNX exporter is generic). `deploy_ref.npz` v2 must carry the 18-joint order + per-joint action scales — extend via the track2 env's own dump (new script if needed, no edit to `play.py`).
-- **D14 — Scheduling & TensorBoard.** GPU is serialized across tracks (isolation contract #7). Estimated wall-clock at 1024 envs: flat ~2.7 s/iter (≈4.5 h / 6000 iters); terrain phases assume ~3.5–4.5 s/iter and may need 512 envs if the terrain mesh + raycaster pushes VRAM — acceptable, adjust batch via `num_steps_per_env` only if learning destabilizes. After every launch: TensorBoard :6006 alive, track2 logdirs added with `t2_*` labels.
-
----
-
-## Phase plan
-
-Each phase = its own session(s); each training phase ends with: checkpoints archived note in `TRACK2_LOG.md` (new file, running journal, created in T2-P0), TensorBoard screenshot-worthy scalars named, GUI verdict recorded verbatim, and a `TRACK2_PHASEN_DESIGN.md` written (same skeleton as `PHASE7_DESIGN.md`).
-
-### T2-P0 — Scaffold + zero-drift regression (CPU only, no user gate needed)
-**Goal**: new worktree + `plen_track2` package that registers `PLEN-Track2-Flat-v0` as an exact behavioral clone of today's flat env (still 12-DOF), proving the isolation seam before anything changes.
-**Work**:
-1. Worktree/branch: already created 2026-07-19 (see Git branch strategy) — just `cd` into `.claude/worktrees/track2`.
-2. Create package per D1: `__init__.py` (registers the 4 task IDs; Distill/StudentFT cfg entries may raise NotImplemented until T2-P6), env/cfg copies (renamed classes, otherwise byte-identical behavior), `agents/` copies with stock experiment names, `mdp/` copy, `assets_track2.py` (imports `PLEN_CFG`, applies `.replace()` — at this phase a no-op passthrough).
-3. `TRACK2_LOG.md` created with the journal skeleton.
-**Gate (CPU smoke, no Isaac GPU)**: `python -c "import PLEN_ISSAC.tasks"` from the track2 worktree with PYTHONPATH set lists all 4 new IDs via `scripts/list_envs.py`; `pytest`-style dim assertions on cfg constants; `git -C <stage1-worktree> status` and `git -C <main> status` both untouched. **Kill condition**: any diff appearing in existing files → revert, redo.
-
-### T2-P1 — 18-DOF flat walking (first Track 2 training)
-**Goal**: forward walking on flat ground with all 18 joints in the action space, arms counter-swinging, no regression vs the 12-DOF gait quality.
-**Work**: D2 (action order), D3 (arm actuator params), D4 (ref table 18 + per-joint scales + arm posture penalty), D5 (obs 80 / state 144; update cfg dims + every obs-cat site in the env copy; imitation/ref-deviation terms stay legs-only — arms have no keyframe ground truth). Teacher agent cfg: copy of stock PPO cfg (facts #14).
-**Launch (LATER, user go + GPU free)**: from track2 worktree, `train.py --task PLEN-Track2-Flat-v0 --headless --device cuda --num_envs 1024 --max_iterations 6000 --seed 0`.
-**Gates**: **+300** — alive reward dominant, no NaN, `Curriculum/mean_cmd_scale` off its floor (crash-and-burn below = arm destabilization → kill, apply D4 fallback). **+1500** — mean reward clearly positive and rising, cmd_scale >0.6. **Final** — cmd_scale ≥0.85, then GUI verdict: walks forward, arms swing subtly, **no windmilling/flailing**; A/B vs teacher v13 (fact #16 path) for gait sanity. Wall-clock ≈4.5 h.
-**Risks**: arms pump energy into the torso and destroy balance (→ D4 fallback ladder); obs-dim mistakes (→ smoke asserts before GPU).
-
-### T2-P2 — MG90S high-fidelity actuator (sim2real gap, sim side)
-**Goal**: same walking quality as T2-P1 under the D6 actuator stack (torque-speed line, 50 Hz ZOH, quantization, sag, friction/armature, wider delays).
-**Work**: D6 in track2 assets/env copies only; `MG90S_PARAMS` dataclass single source of truth. May warm-start from T2-P1 final (D5 exception).
-**Launch (LATER)**: same recipe, `--max_iterations 4000` (warm-start) or 6000 (scratch fallback).
-**Gates**: **+300** — no torque-limit oscillation (watch `rew_joint_torques`, action_rate terms). **Final** — velocity-tracking RMSE within 10% of T2-P1's; GUI A/B vs T2-P1: no new vibration/limp. **Kill**: sustained ringing at contact → halve damping guess, re-tune before burning more GPU.
-**Risks**: explicit PD at dt=1 ms less stable than implicit (→ damping/solver-iteration tune, documented in design doc); ZOH aliasing against the 100 Hz policy (→ per-env random hold phase, keep EMA).
-
-### T2-P3 — Slopes 5°–15°
-**Goal**: climb/descend 5°–15° pyramids, blind.
-**Work**: D7 terrain importer (flat + slope columns only), D8 curriculum, D9 privileged height scan (state → 152; **from scratch** — dims changed). Termination tilt threshold stays 45° (15° slope leaves margin).
-**Launch (LATER)**: `--task PLEN-Track2-Terrain-v0 --num_envs 1024` (drop to 512 on VRAM pressure), 8000 iters budget.
-**Gates**: **+500** — flat rows healthy (sanity that terrain plumbing didn't break walking). **Mid** — `Curriculum/mean_terrain_level` monotone rising. **Final** — ≥50% of envs at the 15° row without fall-demotion over a 500-iter window; GUI on 15° up AND down.
-**Risks**: VRAM (mesh + raycaster) → 512 envs; feet contact sensors misbehave on trimesh → verify in a 30-s smoke play before the long run; slow-speed robot can't reach slope from spawn → spawn directly on the slope patch (terrain origins per level).
-
-### T2-P4 — Rough ground + friction/material variety
-**Goal**: walk over 2–10 mm random-rough terrain across static friction 0.2–1.2.
-**Work**: add rough columns (D7), widen material DR (D10). Same dims as T2-P3 → may warm-start from T2-P3 final.
-**Launch (LATER)**: same as T2-P3, 6000 iters.
-**Gates**: **Final** — eval matrix {friction 0.2/0.6/1.2} × {flat/rough-max/slope-15°}: ≥80% episodes without fall termination, tracking RMSE <0.015 m/s; GUI verdict on rough-max.
-**Risks**: rough amplitude vs 1 cm foot clearance — if feet trip, raise `rew_feet_clearance` weight and clearance target before touching terrain amplitude.
-
-### T2-P5 — Natural gait polish @ 2–3 cm/s
-**Goal**: lock the D12 naturalness metrics at the D11 speed band, everything above still passing.
-**Work**: reward tuning only (symmetry/duty/arm-swing/pitch terms), no structural changes; warm-start from T2-P4.
-**Gates**: D11 speed gate (closed-loop, fixed commands 0.02/0.03) + D12 metric table + **user GUI verdict "natural" — this one is explicitly the user's call**, capture their wording in `TRACK2_LOG.md`.
-
-### T2-P6 — Track 2 distillation (TCN student)
-**Goal**: blind student reproducing the T2-P5 teacher, terrain-aware belief via recon.
-**Work**: track2 distill cfg (`frame_dim=80`, recon = privileged width incl. height scan); teacher root hardcode is satisfied because the track2 worktree's own `logs/rsl_rl/plen_teacher` holds the Track 2 teacher (isolation contract #4). DAgger + recon exactly as fact #12.
-**Gates**: losses converge; GUI student-vs-teacher A/B on terrain; no speed collapse (distill at full cmd range — the main line's low-cmd_scale distillation lesson).
-
-### T2-P7 — Student PPO fine-tune → export → hardware handoff
-**Goal**: FT per main Phase 8 recipe (`make_student_ft_init.py` with explicit paths, `TCNActorCritic`), then export ONNX (opset 18, input 1×4000) + `deploy_ref.npz` v2 (D13, 18-joint contract), then **merge into the main line's Phase 9–11 Pi 5 stack** (quantization/ROS 2/validation are shared infrastructure — Track 2 rides it, doesn't fork it). Real-robot 2–3 cm/s validation happens under Phase 11's protocol on the physical terrains.
-**Gates**: FT A/B (no forgetting); ONNX numerically matches TorchScript on random inputs; latency budget re-checked on Pi 5 with the 4000-dim input.
-
----
-
-## Cross-phase risk register
-
-- **Main-line interference** (worst failure): any edit to `plen_issac/`, any log dir collision, any `--resume` cross-track, GPU contention with a live main run. Mitigations are the isolation contract; check `git status` of BOTH other worktrees at every session end.
-- **Arm-driven instability**: D4 fallback ladder (zero ref → double posture penalty → freeze arms at reduced stiffness and ship 12-DOF terrain track while investigating).
-- **Explicit-actuator instability** (T2-P2): tune damping/solver iters on CPU/short GPU probes first; worst case keep ImplicitActuator + bolt ZOH/quantization/sag onto the mg90s_proxy stage instead (loses torque-speed coupling, still a fidelity win).
-- **Terrain never promotes** (T2-P3/P4 curriculum stall): thresholds in D8 are initial guesses — tune promotion ratio before concluding the task is too hard; spawn-on-patch removes travel-distance confounds.
-- **VRAM ceiling**: 512 envs is the sanctioned fallback; below that, cut raycaster resolution before cutting envs further.
-- **Doc drift**: every deviation from this plan gets a dated entry in `TRACK2_LOG.md` + a one-line edit marker in the relevant design doc. This file itself is append-only after approval (add `## Amendments` section rather than rewriting history).
-
----
-
-## Session etiquette (inherited house rules)
-
-1. Ops recipe of fact #15 before any Isaac command; `TMPDIR` trap is real.
-2. PYTHONPATH + `params/env.yaml` verification on EVERY run launch (isolation contract #5).
-3. TensorBoard :6006 alive after every launch/restart; add track2 logdirs (`t2_*` labels).
-4. GUI play (DISPLAY=:0) with the final checkpoint after every training run — the user watches it.
-5. No commit, no push, no GPU >15-20 min without user go. User commits at milestones.
-6. Long runs: nohup pattern, log to `~/isaac_logs/train_t2_<phase>.log`, monitor gates at the stated iteration marks, kill early on kill-conditions — don't burn 4 h on a dead run.
-
-## Verification of THIS plan's scaffold session (T2-P0, CPU only)
+## 0. Operating rules — violating any of these has already cost this project a session
 
 ```bash
-# from the track2 worktree, env activated, PYTHONPATH prepended
-python scripts/list_envs.py | grep Track2            # 4 IDs listed
-python -m pytest source/PLEN_ISSAC -k track2 -q      # dim/cfg asserts (write them)
-git -C /home/dynamix/ws/PLEN_ISAAC status --short                     # empty
-git -C /home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/stage1-reward-rebalance status --short  # unchanged
-# Do NOT launch Isaac/GPU anything; do NOT touch any running training; do NOT commit.
+source ~/miniforge3/etc/profile.d/conda.sh && conda activate env_isaaclab
+export TMPDIR=~/pip_tmp OMNI_KIT_ACCEPT_EULA=Y LD_LIBRARY_PATH=~/isaac_compat_libs:$LD_LIBRARY_PATH
+cd /home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/track2
+export PYTHONPATH=$PWD/source/PLEN_ISSAC:$PYTHONPATH   # REQUIRED. The editable install points at the
+                                                       # MAIN checkout; without this you silently
+                                                       # train main-line code and never find out.
 ```
+
+1. **`python -u` for every Isaac script.** Buffered stdout is swallowed at teardown, so a silent exit 0
+   looks exactly like a silent failure.
+2. **The GUI is the verdict, not the scalars.** This has overturned a scalar-based "pass" three times
+   (v6–v9, Phase 7, and `model_3999` whose scalars all improved while the gait got worse). Every
+   training stage ends with a non-headless run on `DISPLAY=:0` and the operator's verdict recorded
+   **verbatim** in `TRACK2_LOG.md`.
+3. **No GPU run without explicit operator go, and never two Isaac apps at once.** An Isaac app is
+   ~3–4 GB; a 4096-env run holds ~4.7 GB of an 8 GB card. Running two has twice killed a session.
+4. **Do not commit, do not push.** The operator curates history.
+5. **4096 envs is mandatory for training.** At 1024 the task hits a false plateau; this cost a whole
+   6000-iteration run.
+6. **Additive-only.** Zero edits to `tasks/direct/plen_issac/`, or to anything under `scripts/` that is
+   not a `track2_*` file. Track 2 lives in `tasks/direct/plen_track2/` and owns `real_urdf/`,
+   `usd_real/`.
+7. **Never `--resume` across a dimension or semantics change.**
+8. **`--checkpoint` takes an ABSOLUTE PATH**, and `--load_run` is ignored entirely when it is given.
+9. **The GUI runs at 0.18× real time** (headless too). Do not compare speed by eye without converting;
+   use `--video` to play back at true rate.
+10. `scripts/list_envs.py` cannot list PLEN ids (it filters on `"Template-"`). Use
+    `scripts/track2_smoke.py`.
+
+> **MERGE HAZARD.** Stage A1 archives the main line's stale root `.md` files into
+> `docs/track2/archive/mainline_snapshot_2026-07-21/`. That move exists **only on branch
+> `worktree-track2`**, and Track 1 is using `HANDOFF.md` and `PLAN.md` at the repo root *right now*.
+> Merging this branch into `master` as-is would delete those paths from master. **Restore them before
+> any merge, or merge selectively.**
+
+---
+
+## 1. Why v2 exists
+
+The original research proposal (`研究計畫摘要表(C802).pdf`, §三.1) **predicted this project's failure
+and prescribed the fix**:
+
+> 由於此類低成本馬達存在顯著的齒輪背隙與控制死區，若單純依賴域隨機化來覆蓋這些高度非線性的物理誤差，
+> 往往迫使策略為了避免跌倒而變得極度保守，導致機器人出現**原地踏步或顫抖**等無效動作，無法產生足夠的
+> 動量來驅動機械結構。
+
+All three symptoms are present and documented: the twitch (settled 2026-07-27 as the policy's own
+output — it reproduces in sim with *ideal* actuators), the planted-feet shuffle that defeated every
+pure-RL run, and "stiffen and ride it out" instead of a catch-step.
+
+The proposal's two answers were an **actuator network** (§四.1b — an MLP trained on real
+command-vs-response data, inserted between the ideal PD command and the applied torque; Hwangbo et al.
+2019) and **RND intrinsic reward** (§四.3a — explicitly to escape the 「站立不動」 local optimum and to
+encourage 抬腳跨越/大幅度擺臂). **The actuator net was never built.** RND *is* configured and active
+(weight 0.3).
+
+What was built instead, when pure RL failed, was a **workaround layer**: an open-loop reference gait
+table, a residual action space, and a weight-8.0 gait-imitation reward. It produced forward walking,
+but it papered over the actuator gap rather than closing it. The operator's own diagnosis:
+
+> 訓練起來的 policy 影響很小，等於基本都是靠預設步態在走。他才無法學會跨步平衡。
+
+A policy that only perturbs a fixed clock never has to *author* a step, so it cannot author a
+catch-step either.
+
+### Two independent bugs found 2026-07-27/28
+
+**(a) The hip-roll wall.** The URDF capped abduction at 0.15 rad (8.6°) per leg — the direction a
+lateral catch-step is made of — while the real joints travel ±0.6 rad (hand-measured, both stops) and
+the policy commanded +0.714/−0.749. Both joints sat *at* the limit under full torque (0.180 Nm = the
+effort limit) **100 % of every step**.
+
+Capture-point arithmetic (mass 356 g, CoM 0.1419 m above the sole, ω = √(g/h) = 8.32 rad/s, hip-roll
+axis to sole 0.1055 m):
+
+| push dv | capture point needed | reach @ 0.15 rad | reach @ 0.55 rad |
+|---|---|---|---|
+| 0.20 m/s | 2.41 cm | **1.58 cm** | 5.51 cm |
+| 0.30 m/s | 3.61 cm | **1.58 cm** | 5.51 cm |
+| 0.35 m/s | 4.21 cm | **1.58 cm** | 5.51 cm |
+
+**Fixed** — see §2.
+
+**(b) The push curriculum never left its floor.** `plen_track2_env.py:466` divides
+`common_step_counter` (which increments once per *policy step*) by `max_episode_length` (2000) where
+the intended divisor is `num_steps_per_env` (24). **83× slow.** At 4000 PPO iterations the curriculum
+scale is 0.317, so the dv peak actually applied was **0.111 m/s** while the acceptance probe pushed at
+**0.2–0.3**. All four failed D15 runs were trained on a shove 2–3× smaller than the one they were
+graded on. This also explains why v3's "lower the impulse" changed nothing — it moved 0.111 → 0.095.
+
+**Consequence: the four D15 catch-step conclusions in the archived docs are VOID**, as are the
+baselines `survival 0.828 / 0.719 / 0.625` and `lateral_step_m 0.0094–0.0120`. Do not compare against
+them.
+
+**The robot model is settled.** URDF, USD and the physical machine now agree, operator-verified by eye.
+Do not spend time re-validating geometry.
+
+> **PARTLY OVERTAKEN 2026-07-29 — by measurement, not by eye.** The bench's travel table
+> (`bench_sysid.MEASURED_HALF_TRAVEL_RAD`) disagrees with the URDF on six joints, in both
+> directions: the knees (±0.280) and ankle-foots (±0.380) are **2.3× and 1.9× tighter than the
+> machine**, and the two hip rolls' adopted ±0.55 is **~20 % beyond what the servo actually
+> reaches** (±0.464 / ±0.421, measured as where travel stops growing with the command). Nobody
+> should re-measure geometry *by eye* — that part stands. But these are instrumented numbers and
+> they have consequences: the tight joints cannot reproduce the bench's own step amplitudes, so
+> four Stage B criteria are BLOCKED rather than judged, and the loose hip rolls mean the sim is
+> stronger than the machine on exactly the axis the lateral catch-step uses. Fixing either needs a
+> URDF edit **and a USD reconversion**; left undone deliberately.
+>
+> **SUPERSEDED AND SETTLED 2026-07-30 — T11, all sixteen axes** (`plen_rom_limits.json`, a
+> **commanded-angle** measurement: no potentiometer, no ADC fit, so it does not carry the discount
+> (1d) had to apply to the pot survey). The URDF is tighter than the machine on **all twelve leg
+> joints**, by up to 0.77 rad. Worse, the hip rolls are not tight, they are **on the wrong side**:
+> the URDF gives `r_hip_r_thigh` −0.15..+1.50 where the machine does **−0.524..+0.436**, and
+> `l_hip_l_thigh` −1.50..+0.15 where the machine does **−0.436..+0.698**. The hip yaws, modelled
+> symmetric ±1.57, are asymmetric on the machine and in opposite directions left to right. T11 also
+> confirms the adopted ±0.55 hip roll is more than the machine has on three of its four ends.
+>
+> **No USD reconversion needed.** Applied at runtime as `cfg.rom_limit_override`
+> (`"suggested"` = training, keeps T11's 0.05 rad margin; `"measured"` = the gate, reproduces the
+> bench's own amplitudes; `None` = the old URDF). Tables live in `bench_sysid`
+> (`MEASURED_TRAVEL_RAD`, `COMMAND_REACHABLE_RAD`, `ROM_REACH_RAD`, `ROM_LIMIT_RAD`,
+> `ROM_PULSE_CLIPPED`, `ROM_SIGN_UNVERIFIED`). **All sixteen axes since 2026-07-30**, when the
+> operator verified the four arm signs on the machine (all +1). Neither written table is the raw
+> travel: several joints move further than the deploy path can **command** them (`r_knee_r_shin`
+> travels to −2.18 rad, bottoms out at −1.5708 as a command), and a sim allowed the raw travel is
+> stronger than the machine on something the robot can never be asked to do. `track2_bench_table`
+> diffs the frozen tables against the JSON; `track2_smoke --build` checks the limits landed on the
+> right joints **by name**. **CHANGES CHECKPOINT SEMANTICS** — a policy trained against the old
+> walls balances against them.
+
+---
+
+## 2. Already done (2026-07-27/28, uncommitted, CPU-smoke green)
+
+- **`source/PLEN_ISSAC/real_urdf/plen_real.urdf`** — Track-2-only robot description. `meshes` is a
+  symlink to `../urdf/meshes` so the STLs are shared, not duplicated. Two changes, both on
+  `r_hip_r_thigh` / `l_hip_l_thigh`: the servo box lowered **4 mm** (operator-measured; verified by FK
+  diff — exactly 14 links from thigh down move −4.00 mm, x/y unchanged) and limits → symmetric
+  **±0.55 rad**. The file header documents both.
+- **`source/PLEN_ISSAC/usd_real/plen/plen.usd`** — converted via `scripts/tools/convert_urdf.py` with
+  settings **identical** to the main line's `config.yaml` (verified by diff; only paths differ).
+  Command used:
+  ```bash
+  python -u scripts/tools/convert_urdf.py $PWD/source/PLEN_ISSAC/real_urdf/plen_real.urdf \
+      $PWD/source/PLEN_ISSAC/usd_real/plen/plen.usd \
+      --joint-stiffness 2.0 --joint-damping 0.1 --headless
+  ```
+- **`assets_track2.py`** — `PLEN_CFG` points at the new USD; spawn z 0.16 → **0.164** (the lowered hip
+  takes the sole 4 mm further down, so the old spawn would start the feet ~1 mm inside the ground).
+- **`scripts/track2_smoke.py`** — isolation guard: Track 2's USD must differ from the main line's, the
+  main line must still be `usd/plen/plen.usd`, spawn height must compensate. It caught a real path bug
+  (`parents[5]` vs `parents[4]`) on its first run.
+- **Probes** — `--joint_stats` and `--hip_roll_limit` added to `track2_residual_ab_probe.py`;
+  `--hip_roll_limit` added to `track2_push_recovery_probe.py`.
+
+Measured effect of the fix (same frozen checkpoint, **no retraining**):
+
+| hip roll | before | after |
+|---|---|---|
+| `pos span` r / l | 0.404 / 0.392 | **0.805 / 0.793** |
+| `sat frac` r / l | 1.00 / 1.00 | **0.31 / 0.55** |
+| `|tau|mean` r / l | 0.1800 / 0.1800 | **0.079 / 0.123** |
+
+Push survival collapsed 0.77 → 0.06, which is **expected** — the old policy balanced against the fake
+wall — and is why everything must be retrained from scratch.
+
+**Track 1 is untouched** and still uses `usd/plen/plen.usd`; its champion is on the physical robot.
+
+---
+
+## 3. Stage sequence
+
+| stage | what | GPU? | gate |
+|---|---|---|---|
+| **A** | Docs consolidation, code purge, the two bug fixes, elbows fixed in URDF | no | ✅ **DONE 2026-07-28** — `SMOKE PASSED`, 93 checks, 16/72/132 |
+| **B** | Actuator model **measured** from bench data (nothing is fitted any more) | no | 🔶 **2026-07-30 FINAL: 8 fail, 0 blocked** (from 23 at baseline). Solo gain 10/10 (bias +0.042), solo lag 9/10, rest 16/16. Adopted: T11 joint limits, uniform dead time, 5 ms rig latency, `servo_gain` 30 with hip rolls 20. Residual is four `t90` + two loaded speed + one lag — a STEP question, not a latency one. Friction, feedback lag and gear lash were each tested and rejected; see `TRACK2_LOG.md` |
+| **C** | Reward function rewritten for standing balance | no | CPU assertions on every term |
+| **D** | Train standing balance + lateral catch-step | **yes** | capture-point metrics + **GUI verdict** |
+| **E** | Hardware validation, ending in first floor contact | no | operator's eye; blocked on UART |
+| **F** | Walking | **yes** | GUI verdict |
+| **∥** | UART downlink tail (track1 task, start now) | no | 3 min soak, `max_cmd_gap_ms` ≤ 50 |
+
+---
+
+## Stage A — consolidate, purge, fix
+
+### A1. Documentation
+
+Archive with `git mv` (history preserved — this is a snapshot, not a deletion):
+
+| destination | files |
+|---|---|
+| `docs/track2/archive/` | `TRACK2_HANDOFF.md`, `TRACK2_SIM2REAL.md`, `TRACK2_PHASE1_DESIGN.md`, `TRACK2_PHASE2_DESIGN.md`, `TRACK2_CATCHSTEP_BRIEF.md` (v1 of this file is already there) |
+| `docs/track2/archive/mainline_snapshot_2026-07-21/` | `HANDOFF.md`, `PLAN.md`, `PHASE7_DESIGN.md`, `PHASE8_DESIGN.md`, `PHASE8_PLAN.md`, `NOTES_INSTALL.md`, `GUI_GUIDE.md` |
+
+Two deliberate exceptions: **`TRACK2_LOG.md` stays live** at the root (it is the dated journal — append
+an entry marking the four D15 conclusions void and pointing here); **`README.md` stays** (repo front
+door). Re-read the MERGE HAZARD in §0 before doing the second row.
+
+**Gate:** `ls *.md` shows only `TRACK2_PLAN.md`, `TRACK2_LOG.md`, `README.md`; `git log --follow` still
+reaches every archived file's history; `git -C ../track1 status` unchanged.
+
+> **As executed, 2026-07-28.** Two corrections to this section:
+> 1. Every file in the FIRST row is **untracked**, so `git mv` refuses them — they were moved with a
+>    plain `mv`. `git log --follow` therefore only applies to the mainline-snapshot row, which was a
+>    real `git mv` and whose history is intact (checked on `PLAN.md`). Track 1 status: unchanged.
+> 2. A fourth root `.md` remains: **`NEXT_AGENT_PROMPT.md`**, the operator's own handoff-prompt file,
+>    deliberately left in place. It is a live working file, not a superseded design document, and
+>    filing it under `archive/` would be wrong. The gate's spirit — no stale design docs at the root
+>    — holds.
+
+### A2. Code purge — delete, do not disable
+
+Leaving dead paths behind is how the next agent re-enables one by accident.
+
+| remove | where |
+|---|---|
+| reference gait table, `_sample_ref`, `_build_gait_ref_table`, the `motions/` JSON dependency | `plen_track2_env.py:239-430` |
+| `residual_mode`, `probe_zero_action`, `probe_zero_ref`, `_ref_amp_eff`, `amp`/`amp_eff`, `ref_amp_ramp_s` | env + cfg |
+| RSI reset path (it spawns *on the reference*, which no longer exists) | `env.py:1151-1196` |
+| gait clock (`_gait_phase`, its 2 sin/cos obs slots), `gait_cycle_time_s` | env + cfg + obs |
+| `rew_gait_imitation`, `rew_joint_positions` (scored vs the reference), `rew_hip_yaw` (referenced to it), `rew_arm_posture`, `imitation_*`, the `ref_deviation` termination | env + cfg |
+| `push_stand_recovery_amp`, `rew_push_step`, `rew_push_step_vel`, `push_step_outward_deadzone`, the `push_ok` forgiveness machinery | env + cfg |
+| `_standing_mask` | env |
+| `scripts/track2_arm_fk_probe.py`; the `--mode A/B` and `--arm_amp` paths of `track2_residual_ab_probe.py` | scripts |
+
+**Keep:** the joint-list plumbing and the `CTRL_JOINT_NAMES` order contract; the delay / EMA / backlash
+chain (Stage B replaces its *contents*, not its position); IMU and contact sensors; the push impulse
+event; `--pin_air` and `--joint_stats`; the smoke gate and its isolation guard.
+
+**Dimensions after the purge:** action **16**, observation **72** (3 cmd + 9 torso IMU + 3×16 joint +
+12 foot IMU — the gait clock's 2 slots are gone), privileged 60 (28 fixed + 2×16), state **132**.
+Update the three literals at `plen_track2_env_cfg.py:140-142` and the per-block constants at
+`track2_smoke.py:82-89`; the smoke gate re-derives the joint-count part from the name lists
+automatically.
+
+> **As executed, 2026-07-28 — two things this list did not say, both forced by it:**
+>
+> 1. **The clock takes three more reward terms with it.** `rew_contact_state`, `rew_swing_contact`
+>    and `rew_feet_clearance` are all defined against the clock's *target*-contact pattern, so they
+>    cannot survive its deletion; `_target_contact_flags` is gone with them. `stance_feet_slip`
+>    survives, re-gated on **actual** contact — strictly more correct (a foot really touching and
+>    sliding is dragging, whatever a phase would have predicted), and the form Stage C keeps.
+>    `feet_air_time` and `foot_placement` are not clock-derived and were left alone.
+> 2. **The privileged block only stays at 28 fixed because of a substitution.** Two of those 28 were
+>    the clock's target-contact flags. Rather than let the state width fall to 130 (contradicting
+>    this plan) or freeze a constant into the critic's input, that slot now carries **each foot's
+>    current air time [s]** — real privileged information for a balance task, same width.
+> 3. Also deleted, not in the list but reference-derived: `rew_hip_yaw` (scored against the
+>    reference's pelvic yaw) and the `knee_abs_err` telemetry. **`rew_hip_yaw` was the only guard
+>    against the ±90° hip-yaw foot-splay exploit** — if that shape reappears in a Stage D GUI
+>    verdict, re-add it scored against the DEFAULT pose, never against a reference.
+
+### A3. Fixes
+
+- **Curriculum divisor** (`env.py:466`): divide by `num_steps_per_env`, not `max_episode_length`. Log
+  `Curriculum/push_scale` alongside `mean_cmd_scale` and assert it in the smoke gate.
+- **`PLEN_CFG_HIFI` is broken** (`assets_track2.py:97-102`): it re-derives from the main line's
+  `_PLEN_CFG` and overrides only `actuators` — no `spawn=`, no `init_state=` — so
+  `PLEN-Track2-Flat-HiFi-v0` still loads the **old walled USD** and spawns at 0.16. Give it the same
+  treatment as `PLEN_CFG`, and extend the isolation guard to cover it (it currently checks `PLEN_CFG`
+  only).
+- **Recovery window**: `push_recovery_window_steps = 25` carries a comment claiming "0.5 s at 50 Hz".
+  The env runs at **100 Hz** (`decimation 10` × `sim.dt 1/1000`), so it is really 0.25 s. Derive
+  whatever survives from Stage B's fitted dead time + rise time and log its length in seconds.
+
+  > **Done, partly deferred.** Confirmed 100 Hz and 0.25 s; the comment is corrected and the length
+  > is logged every reset as `Curriculum/push_window_s` (with `Curriculum/push_scale` beside it —
+  > the divisor bug hid for four runs because that number was never plotted). The window's only
+  > remaining job is the **privileged push observation**, since A2 deleted every reward and
+  > termination it used to gate. The value stays 25 steps for now — a defensible bracket on the
+  > bench numbers (dead time 40.5–96.3 ms + t90 120–197 ms) — and **Stage B re-derives it** from the
+  > fitted response.
+- **Elbows → fixed joints.** *(Done. One consumer the plan did not name: the main line's
+  `PLEN_ARM_ACTUATOR_CFG.joint_names_expr` lists all six arm joints, and an actuator group whose
+  expression cannot be resolved **aborts articulation setup** — so Track 2 now owns
+  `PLEN_TRACK2_ARM_JOINT_NAMES` (4 joints) in `assets_track2.py`, and the gate asserts the cfg's
+  `ARM_JOINT_NAMES` matches it. The forearm links survive the conversion, gate-checked.)*
+  In `real_urdf/plen_real.urdf` change `re_servo_r_elbow` and
+  `le_servo_l_elbow` to `type="fixed"` (drop `<limit>`/`<axis>`), re-run the conversion command from
+  §2, and confirm the new USD. Operator decision: the two elbows are physically present but **unwired**
+  and must be **completely immobile** so they cannot confound training. Fixed joints guarantee that
+  with no gains to tune and no drift; the forearm's mass and inertia are still simulated
+  (`merge_fixed_joints=false`), so only the compliance is idealised. `find_joints` will no longer
+  return them — check every consumer of the joint-name lists.
+- `entropy_coef` 0.0007 → **0.00075** (= 0.001 × 12/16). Arithmetic only; this parameter is solved and
+  was never the limiter.
+- **`ema_alpha` discrepancy**: the code has **0.6**; the proposal §四.5b specifies **0.8** (per
+  Katayama, `q_cmd(t) = 0.8·q_cmd(t−1) + 0.2·a(t)`). Reconcile deliberately and record which won — it
+  changes the command the servo actually receives.
+
+  > **RECONCILED 2026-07-28 — 0.6 wins, 0.8 is not adopted.** They are different filters, not two
+  > spellings of one: the proposal applies α once per **50 Hz** control step (τ ≈ 90 ms), the code
+  > applies α=0.6 **ten times per policy step** at 1 kHz (0.6¹⁰ = 0.006 retention per 10 ms step,
+  > τ ≈ 2 ms — about 45× faster). 0.6 stays because **the shipped robot runs exactly this chain**:
+  > `deploy/plen_champion/pi5_run.py` (`ema_substeps=10`) and `deploy/HARDWARE_UNOQ.md`'s MCU rule
+  > 「EMA 命令鏈（α=0.6，10 子步）要在 MCU 上重現」. Every bench number Stage B fits — the
+  > `pos/cmd = 1.19` target included — was measured **through that chain**, so adopting 0.8 would put
+  > the sim at odds with the machine that produced the data. If the gear-protection argument for a
+  > slower filter is revisited: change the robot first, then re-collect the bench sweep, then the sim.
+
+### A4. Gate
+
+```bash
+timeout 900 python -u scripts/track2_smoke.py --build --hifi --num_envs 4 --steps 200 --device cpu
+```
+
+Must assert: dims 16/72/132 auto-derived; `robot.num_joints == 16` and neither elbow name resolves;
+HiFi isolation (USD path + spawn z); `_push_curriculum_scale` equals its analytic expectation; and a
+grep-based check that **no symbol from the A2 purge list still resolves**, so a half-finished deletion
+fails the gate rather than lurking.
+
+> **PASSED 2026-07-28: `SMOKE PASSED — all checks green`, 93 checks, 0 failures.** Notes for whoever
+> touches this gate next:
+> - `--hifi` **skips the plain `--build` branch** (`if args_cli.build and not ... and not args_cli.hifi`),
+>   so the single command in this section would have run the new articulation and curriculum
+>   assertions on neither env. They are now in `robot_shape_checks()` / `push_curriculum_checks()`
+>   and called from **both** branches. `--build` alone was re-run separately: 81 checks, 0 failures.
+> - The purge scan **tokenizes** the sources and skips comments and strings, so the deliberate
+>   "this was deleted and why" notes in the env and cfg do not trip it. It also fails on any
+>   reference to `46_Walk_Forward` — the reference table's one external dependency.
+> - `push_curriculum_steps_per_iter` (new cfg field, = 24) is what the divisor fix divides by; the
+>   gate asserts it equals `PPORunnerCfg.num_steps_per_env`, since the env cannot import the agent
+>   cfg without a circular import. **Change one and the gate fails until you change the other.**
+> - Zero-action rollout: 0 terminations over 2 s on both envs — the robot stands at the default pose
+>   with no policy at all.
+
+---
+
+## Stage B — the actuator network (proposal §四.1b)
+
+The sim's chain — backlash deadband → slew limit → implicit PD — **can only lag**. Mean `pos/cmd` is
+**0.77 in sim** against **1.19 measured on the robot**: real servos overshoot and ring on arrival, and
+nothing in the current model can. Hand-tuning `armature`/damping to fake this is guesswork; the
+proposal specifies the right answer and the bench data exists.
+
+### Bench system-ID — the training data (T9, ten instrumented leg joints)
+
+| joint | dead time ms | loaded speed rad/s | backlash rad | t10 ms | t90 ms |
+|---|---|---|---|---|---|
+| r_hip_r_thigh | 91.0 | 4.45 | 0.0547 | 5.3 | 163.5 |
+| r_thigh_r_knee | 66.6 | 7.04 | 0.0468 | 20.2 | 130.0 |
+| r_knee_r_shin | 73.7 | 6.05 | 0.0388 | 12.4 | 135.6 |
+| r_shin_r_ankle | 63.8 | 5.65 | 0.0686 | 60.5 | 196.9 |
+| r_ankle_r_foot | 63.4 | 9.13 | 0.0307 | 49.8 | 136.8 |
+| l_hip_l_thigh | 84.7 | 4.69 | 0.0321 | 1.2 | 140.0 |
+| l_thigh_l_knee | 56.7 | 5.17 | 0.0489 | 5.3 | 136.7 |
+| l_knee_l_shin | 41.7 | 5.99 | 0.0345 | 5.4 | 142.7 |
+| l_shin_l_ankle | 96.3 | 6.88 | 0.0372 | 16.8 | 120.1 |
+| l_ankle_l_foot | 40.5 | 7.59 | 0.0260 | 69.1 | 174.8 |
+| **range** | **40.5–96.3** | **4.45–9.13** | **0.026–0.069** | **1.2–69.1** | **120–197** |
+| sim assumes | (delay model) | **10.47 no-load** | **0.0262** | — | — |
+
+Source: the `sysid` block of each channel in `plen_pot_calibration.json`.
+
+**These are fixed individual differences, not noise.** The sim draws every joint from one distribution
+per env, so the policy can never learn "the right hip roll is always the slowest one". Condition the
+net on a joint embedding (or train per-joint heads) and randomise around each joint's own centre,
+spread ≈±40 % so the policy learns a tendency rather than one serial number. The 6 uninstrumented
+joints (2 hip yaws + 4 shoulders) take the median with a **wider** spread, marked in code as guesses.
+
+**Model:** an MLP mapping a short history of (position error, joint velocity, command) to applied
+torque, inserted where the PD output is computed. It learns the response *shape* — dead time,
+acceleration, and the arrival overshoot — instead of us asserting it. If the raw command/response
+traces from the 2026-07-27 hung-up run were kept via `/api/obsrec`, use them; they are richer than the
+summary statistics. Otherwise collect a fresh bench sweep — no GPU needed.
+
+> **CORRECTION, 2026-07-28 — this paragraph's method is not available on this robot.** The textbook
+> actuator net is supervised on *measured torque*: state history in, applied torque out. **This robot
+> cannot produce that label** — no torque sensor, no current sense, and §1 of the archived
+> SIM2REAL doc already lists output torque, stall torque, working current and rail sag as never
+> measured. Fresh bench traces would give better *kinematic* references but still could not supervise
+> a torque-output MLP. The fit therefore runs through the **closed loop against kinematic targets**
+> either way, and fresh data is an improvement to that fit, not a precondition for it.
+> No raw traces survive in any case: `plen_pot_calibration.json` holds summary statistics only, and
+> the `/api/obsrec` capture was not kept.
+>
+> **What was built instead** (see `TRACK2_LOG.md` 2026-07-28): the servo's own closed loop — a rate
+> command proportional to a dead-time-delayed position error, saturating at the joint's measured
+> loaded speed, with the servo's position deadband and the gear lash as a play operator. Overshoot
+> is then a *consequence* of the feedback lag rather than an assertion, which is the same property
+> this paragraph wanted from the net. One free parameter per joint (`feedback_lag_s`), fitted against
+> each joint's own measured `pos/cmd`; everything else in the model is measured. An MLP can distill
+> this later if the proposal's letter matters, but it would be distilling a fitted model, not
+> learning from data — say so if it is done.
+
+### Also fix, from measured numbers
+
+| field | from | to | why |
+|---|---|---|---|
+| `zoh_period_steps` | 2 (50 Hz) | **1** | firmware went to 100 Hz on 2026-07-27, all 12 channels written every tick |
+| `quantization_rad` | 0.01 | **0.0043** | PCA9685 LSB at 100 Hz |
+| `deadband_rad` | 0.0262 | **0.038** | bench median |
+| transport delay | uniform 0–10 ms, drawn **once per episode** | per-step drop-out process resampled **within** the episode | the robot runs 26–42 ms with 74–111 ms spikes a few times a minute, and a spike is a **frame that did not arrive** (last command holds) — not a longer delay |
+| `noise_imu_accel` | 4.0 m/s² uniform | the real noise floor | the current noise alone exceeds the robot's entire observed variation on that axis |
+| torso/foot accel | Isaac's 1 ms velocity difference | **44 Hz low-pass, then clip ±2 g** | sim spans −80.5..125.1 m/s² where the robot spans 8.84..11.98; three of four foot-accel axes are already railed *while hung up* |
+| foot gyro | — | clip at ±1000 °/s (17.45 rad/s) | measured peak 15.8 rad/s hung up — ~10 % headroom. Do **not** widen to ±2000; that means recalibration |
+| `projected_gravity` noise | ±0.06 | **leave alone** | robot is ±0.006; sim being ~10× dirtier is the safe direction |
+
+The delay change is a **model-structure** change, not a range change, and it is the one most likely to
+reproduce the operator's 「走不完整」.
+
+### Gate — policy-free
+
+Stage A voids every checkpoint, so the gate must not need one. Drive the joints open-loop with a
+recorded or synthetic command stream, hung at `--pin_air 0.30`, and compare against the robot:
+
+| metric | now | target (measured) |
+|---|---|---|
+| ~~mean `pos/cmd`~~ | 0.77 | ~~**1.19 ± 0.10**~~ — **demoted to a diagnostic 2026-07-30, see below** |
+| **solo gain, per joint** | — | **within 0.15 of the P2 sine sweep** ← THE criterion |
+| **solo gain, mean bias** | — | **within ±0.10** — catches a systematic tracking bias |
+| rest σ, every joint | 14° limit cycle | ≤ **0.0066 rad** (P6: the joints do not buzz) |
+| `sat frac`, every joint | 1.00 on hip rolls | ≤ 0.50 |
+| **solo total lag, per joint** | — | **within 20 % of `SINE_LAG_MS` at 0.8 Hz** ← replaced per-joint dead time |
+| t90, loaded speed, per joint | — | within 20 % of the table above |
+| ~~dead time, per joint~~ | — | ~~within 20 %~~ — diagnostic only; its own repeatability is worse than the tolerance |
+
+**Trap:** `--pin_air 0.16` is **not hung up** — 0.16 m is standing height and the feet stay on the
+floor. Use **0.30**.
+
+**Limit of this gate, state it plainly:** everything here is measured **hung up**. Ground friction,
+foot contact and rail sag under load remain unmeasured until the robot lands. Stage B's gate is
+**necessary, not sufficient**.
+
+> ### CORRECTION 2026-07-29 — the bench round landed, and it disputes this gate's own target
+>
+> Full detail in `TRACK2_LOG.md` (2026-07-29). Four things this section gets wrong now:
+>
+> **1. Nothing in the servo model is fitted any more.** `feedback_lag_s` was the one fitted number;
+> it is measured two independent ways (step overshoot/arrival-speed, and the phase slope of a
+> 0.3–4 Hz sine sweep), which agree within 3–24 % on eight of ten joints. Per joint it is
+> `sine_total_lag_s − dead_time_s`. `servo_deadband_rad` is measured per joint too (0.0045–0.0185,
+> median 0.0120) where this plan's model had one global 0.017 rad datasheet assumption.
+>
+> **2. `mean pos/cmd = 1.19 ± 0.10` is measuring the wrong thing, and the robot says so itself.**
+> That number comes from the 2026-07-27 capture where a policy drove the **whole body at once** on
+> a compliant harness. The 2026-07-29 sweep drove **one joint at a time** at ±30 ° — a *larger*
+> amplitude than most gait spans — and measured a gain of **≤ 0.99 on every joint at every
+> frequency**. A single MG90S on this robot does not overshoot; whatever pushes `pos/cmd` above 1
+> during a gait is a whole-body effect a rigidly pinned sim cannot reproduce. The 2026-07-28 model
+> hit 1.251 only by fitting per-joint lags 2–6× the measured ones, i.e. by putting a whole-body
+> effect inside the actuator. **Recommendation: read this gate on the SOLO phase and demote 1.19 to
+> a diagnostic.** Not done — it changes a gate criterion, so it is the operator's call, and the gate
+> still reports FAILED on it.
+>
+> **3. Three of the numbers in the table above are superseded**, and one row was a modelling error:
+> `deadband_rad` 0.038 → **0.0330**, `max_speed_rad_s` 6.023 → **6.560**, `servo_error_deadband_rad`
+> 0.017 → **0.0120** (all measured medians). The error: the env subtracted the **deployment**
+> transport midpoint (34 ms) from each bench dead time, but the bench rig is not the walk downlink —
+> it is one RPC to the MCU. It now subtracts `BENCH_RIG_LATENCY_S = 10 ms`. **Total dead time in
+> training therefore rises from ~40 ms to ~56–72 ms**, matching this plan's own control-loop budget,
+> and it eats into the Stage D catch-step margin against 1/ω = 120 ms.
+>
+> **4. The gate is no longer one experiment.** It runs REST (against the robot's 30 s stationary
+> hold — the joints do **not** buzz, and the sim's old limit cycle is what corrupted 2026-07-28's
+> step numbers), STEP (the bench's own 4-amplitude × 2-direction protocol, one joint at a time,
+> pooled by median — `t9_trace_report.py`'s `t90` is absolute and *contains* the dead time, which
+> the old gate subtracted), SWING (whole-body, the 1.19 regime) and SOLO (one joint per env, the P2
+> regime). A criterion that cannot be compared like-for-like is reported **BLOCKED**, never passed:
+> six are, all traceable to the URDF-vs-machine travel disagreement in §1.
+>
+> ### OPERATOR DECISIONS 2026-07-30
+>
+> **1. SOLO is the criterion; `pos/cmd` is a diagnostic.** Adopted. The gate prints `pos/cmd` under
+> `[DIAG]` and gates on the solo gain: ±0.15 per joint, plus ±0.10 on the mean bias so a systematic
+> offset cannot hide behind eight individually-passing joints. The gate now also FAILS if the SOLO
+> phase was skipped (`--num_envs < 16` or a sweep active) rather than passing quietly.
+>
+> **1b. The per-joint step dead time is replaced by the SINE TOTAL LAG** (operator, 2026-07-30).
+> Measured in sim from the phase of the SOLO sweep's fundamental — same estimator as the report, no
+> fitting. Read at **0.8 Hz**, *not* at the report's headline `≥1.5 Hz` median: at the P2 amplitude
+> the peak commanded rate is 5.9 rad/s at 1.8 Hz against loaded speeds of 3.90–8.33, so the high
+> rows are slew-saturated and their phase measures the speed cap. `bench_sysid.SINE_LAG_MS` carries
+> the robot's lag per frequency for this reason.
+>
+> **It found a structural gap the amplitude criteria could not see.** The sim runs ~15–20 ms short
+> of the robot's phase while matching its step response, and no `servo_gain` value fixes both:
+> 60 → 8 fails (all lag), 45 → 6, 30 → 7 (lag improves, `t90` and loaded speed break). The real
+> servo arrives as fast as the sim on a big step yet lags more on a small slow one — the signature
+> of **friction**, which P8 bounded from below (six of ten joints did not move at all when limp) and
+> which the sim guesses at `joint_friction_range = (0.003, 0.02)`. Recommended order: adopt uniform
+> dead time (it alone pulls the sim's lag spread from 15.7–98.4 into 46–75 and halves the gain bias,
+> with fewer parameters), then raise friction, and only then consider fitting the gain. Nothing
+> adopted — both are gate flags (`--uniform_dead_time`, `--servo_gain`).
+>
+> **2. ~~The operator is re-measuring all sixteen axes' travel by hand.~~ DONE 2026-07-30** —
+> `plen_rom_limits.json` / `.md`, T11, 16/16 axes, applied at runtime via `cfg.rom_limit_override`
+> (see §1's SUPERSEDED note and `TRACK2_LOG.md`). It took **BLOCKED from 6 to 3** and, by unblocking
+> 8 previously unjudgeable `t90`/loaded-speed criteria of which 6 fail, took the gate from 8 fails
+> to 14. That is exposure, not regression: the old URDF was hiding them.
+>
+> One caveat carried forward, because T11 cannot see it: the app marks where a joint **stops
+> following its command under its own motor**, so a shortfall against the hard mechanical stop —
+> which would be a **torque** problem, not a geometry one — is not distinguishable in this data.
+> `saturation_effort` / `effort_limit` / `torque_derate_range` remain guesses. One detached servo, a
+> lever arm and a kitchen scale would settle it.
+>
+> **NEW BENCH TASK, and the only way to clear the last 3 BLOCKED criteria: re-sweep CH1, CH5 and
+> CH7 at ±0.40 rad.** The P2 sine sweep used one amplitude, ±0.524 rad, for every channel, and T11
+> shows those three joints only reach ±0.436 / ±0.489 / ±0.436. Their published gains (0.83 / 0.98 /
+> 0.86) are **clipped commands, not tracking ratios** — clip alone predicts 0.83 / 0.93 / 0.83. No
+> sim change can fix a measurement that ran into a stop.
+>
+> ### DECISION TABLE — every option against the current code, measured 2026-07-30 after T11
+>
+> Baseline = what ships today: `servo_gain` 60, **per-joint** dead time, **per-joint** servo
+> deadband, joint friction **0** (the NOMINAL gate deletes the DR term and the USD's value is 0).
+> All rows are one gate command, 64 envs, `--skip_hf`.
+>
+> **RESOLVED 2026-07-30 — three changes ADOPTED, gate 15 → 9, zero blocked.** Shipping now:
+> `BENCH_RIG_LATENCY_S` **0.005** (settled from the two firmwares: the sysid rig runs 50 Hz PWM
+> = median 10 ms of phase delay inside every published dead time, the deployed robot runs 100 Hz
+> = 5 ms, and the sim models neither — so 5 ms comes off, not 10); **uniform command dead time**;
+> `servo_gain` **30** globally and **20** on the two hip rolls (`bench_sysid.SERVO_GAIN`).
+> Solo gain passes on all ten joints (bias +0.042), solo lag on nine, rest on sixteen; the
+> residual 8 failures are four `t90`, two loaded speed and one lag. Details in
+> `TRACK2_LOG.md`. The table below is the evidence those decisions were taken on and is kept as the
+> record — its "current code" row is the pre-adoption state.
+>
+> All rows re-measured against the CLEAN re-swept reference rows (2026-07-30), **0 BLOCKED**.
+>
+> | # | option | fails | of which lag | gain bias | verdict |
+> |---|---|---|---|---|---|
+> | 0 | **current code** | **15** | 8 | +0.076 | — |
+> | A | `--uniform_dead_time` | 14 | 8 | +0.078 | **adopt** |
+> | R | `--rig_latency 0` | 13 | 7 | +0.079 | **settle this FIRST** |
+> | A+C | `--uniform_dead_time --servo_gain 45` | 11 | 5 | +0.056 | after A and R |
+> | **A+R** | `--uniform_dead_time --rig_latency 0` | **9** | 4 | +0.077 | **best free config** |
+> | **A+R+C** | the above `--servo_gain 45` | **7** | **2** | +0.057 | best measured |
+> | D | `--uniform_servo_deadband` | 16 | — | — | **reject** |
+> | B | `--joint_friction 0.02` | **23** | 8 | +0.082 | **reject as a lever** |
+> | B | `--joint_friction 0.05` | **31** | 8 | +0.278 | **reject** |
+>
+> **R — `BENCH_RIG_LATENCY_S` is the one parameter in the actuator model that is neither measured nor
+> gated, and it is mine.** 0.010 s is my estimate (half a PWM frame at the bench rig's 50 Hz), and it
+> is subtracted from every measured dead time before it becomes the sim's command delay. If the
+> report's onset search already times from the MCU's command instant, the PWM frame is part of the
+> servo's real dead time on the deploy path too and subtracting it double-counts. **Worth 5 of the 8
+> lag failures when combined with A.** Settle it by reading `t9_trace_report.py`'s onset search — no
+> robot time needed.
+>
+> **A (uniform dead time) is free**, and it is what lets a uniform +10 ms land evenly. The per-joint
+> spread it removes is not signal: the same two hip rolls' measured dead time moved −51 and −59 ms
+> between two sweeps of the same machine and the ordering inverted, and the report's own variance
+> decomposition says per-joint lag identity is not separable from repeat noise.
+>
+> **C (fit `servo_gain`) still trades phase for step response** and must come last. After A and R the
+> residual is concentrated in **two joints** rather than spread over eight — which is a different
+> problem and may not want a global gain at all.
+>
+> **B is REJECTED as a lever, and the mechanism is CONFIRMED anyway.** The gate had never modelled
+> friction (NOMINAL deletes `joint_parameters`; the USD's value is 0), so every earlier number was a
+> frictionless joint. Pinning it: 0.02 leaves the lag essentially unchanged while collapsing loaded
+> speed; 0.05 makes four joints' lag explode to 292–414 ms, which is stiction STALLING the joint, not
+> adding phase. Also checked at 0.3 Hz, where the joint creeps: friction 0 vs 0.02 gives **identical**
+> lag. Coulomb friction is a torque offset, and at 0.8 Hz / ±0.524 rad the joint peaks at 2.6 rad/s,
+> far above breakaway. The operator's re-sweep independently confirms the PHYSICS is real — lag rises
+> +16.4 / +4.7 / +20.7 ms at 0.3 Hz when the amplitude drops — but the sim reproduces only +1.1 / +2.2
+> / +0.9 of it, and friction accounts for at most +0.7.
+>
+> **Also rejected: raising the feedback lag — it moves phase the WRONG WAY.** Re-deriving it at 0.8 Hz
+> took `r_hip_r_thigh` from 42.4 to **23.8 ms** and blew loaded speed to 27.4 rad/s: staler feedback
+> makes the loop see a larger error for longer, saturate, and arrive EARLIER. That is also what the
+> 2026-07-28 fitted model's 2–6× lags were really buying — amplitude, not lag.
+>
+> **The residual is now two joints, not a scalar.** `r_hip_r_thigh` and `l_hip_l_thigh` are the only
+> surviving lag failures at A+R+C, the only gain outlier, and the two with the huge
+> amplitude-dependence. They are the axes carrying the most lateral gravity load on the harness, and
+> the two Stage D's catch-step is made of. Treat it as a per-joint load/compliance property, not a
+> global parameter.
+>
+> **Still no sim substitute:** `saturation_effort` / `effort_limit` / `torque_derate_range` need one
+> detached servo on a lever arm with a kitchen scale.
+>
+> **Standing at the gate (2026-07-30, FINAL): 8 failed, ZERO blocked** — 1 sine-lag, 4 `t90`, 2 loaded speed. Solo gain passes on all ten. Both hip-roll phase failures were closed by the per-joint loop bandwidth in `bench_sysid.SERVO_GAIN`; gear lash was tested as the explanation first and refuted (`--backlash_scale 0` moves the lag by only 4.3 / 1.4 ms). Was 15 failed before the three changes were adopted; the superseded reading below described 8 sine-lag, 6
+> `t90`/loaded-speed. Solo gain passes on all seven comparable joints; rest passes on all sixteen.
+> The `t90` errors go **both ways** (sim slower on two knees, faster on two other joints), so they
+> are not one scalar being wrong. The 3 blocked are the clipped P2 sweep above, not a sim question.
+>
+> *(Superseded reading, kept for the trail: before T11 the gate read 3 failed / 6 blocked, then
+> 8 failed / 6 blocked once the criterion moved to the sine total lag.)*
+>
+> The three failures are per-joint dead time, +17 / −6 / +7 ms. The backlash-traversal explanation
+> from 2026-07-29 was **tested and refuted** (it fixes one joint, doubles the error on one that is
+> already too fast, and breaks seven that pass — see `TRACK2_LOG.md`). What they most likely are:
+> noise. The same two joints' measured dead time moved **−51 and −59 ms** between the 2026-07-26 and
+> 2026-07-29 sweeps of the same machine, and the joint ordering inverted; the report attributes that
+> to the estimator. A ±20 % per-joint tolerance is therefore tighter than the quantity's own
+> repeatability. **Open recommendation:** relax that criterion, or gate on the sine total lag
+> (53–64 ms, near-uniform, two agreeing estimators) instead of the per-joint step dead time.
+
+---
+
+## Stage C — rewrite the reward function
+
+Start from the proposal §四.4, which contains **no imitation term** — the reference gait was never part
+of the design.
+
+| proposal term | for the standing task |
+|---|---|
+| `r_lin = exp(−1000·(v_xy − v_cmd)²)`, w 1.5 | keep — at `v_cmd = 0` it *is* "stay put" |
+| `r_ang = exp(−50·(ω_z − ω_cmd)²)`, w 1.0 | keep |
+| base posture `g²_xy`, w −5.0 | keep — the core upright term |
+| feet air time `T_air`, w 1.0 | **drop** — a 0.12 s catch-step scores *negative* against a 0.2 s threshold |
+| foot lift `z_swing` | **re-target** — the walking version keys on a gait phase that no longer exists |
+| action rate `(a_t − a_{t−1})²` | keep — hardware protection, explicitly for gear/heat survival |
+| action smoothness `(a_t − 2a_{t−1} + a_{t−2})²` | keep |
+
+Keep the safety/geometry penalties that are not reference-derived: `feet_distance`, `knee_distance`,
+`foot_knee_distance`, `stance_feet_slip`, `base_height`, `lin_vel_penalty`, `ang_vel_penalty`,
+`joint_velocities/accelerations/torques`, `alive`, `termination`.
+
+### The capture-point objective — never tried on this project
+
+```
+h     = CoM height above the support plane        (recomputed each step, not a constant)
+omega = sqrt(g / h)
+xi    = CoM_xy + v_CoM_xy / omega                 (instantaneous capture point)
+S     = convex hull of the feet CURRENTLY IN CONTACT
+r_cp  = -k * dist(xi, S)                          (dense; no window, no deadzone)
+```
+
+CoM must be the mass-weighted `body_pos_w`, **not** `root_pos_w` — at a 2.4 cm target the base is a
+first-order error.
+
+Three properties, each aimed at a specific past failure:
+
+- **No deadzone.** v1 died because its 0.035 m deadzone sat above the 0.012 m step the policy achieved,
+  so the median env saw no gradient.
+- **Cannot be farmed by fast foot motion.** v2 died paying for outward foot *velocity*: the term fired
+  at 0.045 while net displacement stayed 0.003 m. Here a foot in the air contributes **nothing** to
+  `S`; only a foot *in contact* shrinks the distance. Waving a foot pays zero.
+- **Self-zeroes at rest**, so it is not a permanent negative offset.
+
+### RND is load-bearing now
+
+RND is configured and active (weight 0.3) and is the proposal's designated escape from 「站立不動」.
+It was effectively substituted for by the imitation reward; with that gone it carries the exploration
+load alone. Treat its weight as a **Stage D experiment axis** — but change it *alone*, never alongside
+a reward-set change.
+
+### Gate
+
+Every purged term's episode sum is exactly 0 over a 200-step rollout. Then, **before anything else**,
+the anti-farming check: write a synthetic lateral root velocity and verify `dist(ξ, S)` is finite,
+grows monotonically with the injected velocity, and is **unchanged when a foot is lifted without being
+replanted**. This is the cheapest possible way to avoid repeating v2.
+
+---
+
+## Stage D — train standing balance with a lateral catch-step
+
+New additive gym id `PLEN-Track2-Stand-v0`. Commands pinned to zero; the push impulse event drives the
+task. 4096 envs, from scratch, `entropy_coef` 0.00075.
+
+`velocity_range` and the curriculum are set **after** the A3 counter fix, and **the acceptance dv must
+never exceed the maximum trained dv** — that is exactly the mistake the broken counter caused, and
+repeating it would waste a fifth run.
+
+**Actuation budget — the thin margin to watch.** Against the LIPM divergence constant 1/ω = 120 ms:
+
+| dv | capture pt | Δθ | travel @6.0 rad/s | + dead time 65 ms | + transport 30 ms |
+|---|---|---|---|---|---|
+| 0.10 | 1.20 cm | 0.114 | 19 ms | 84 | 114 |
+| 0.20 | 2.40 cm | 0.229 | 38 ms | 103 | **133** |
+| 0.30 | 3.61 cm | 0.348 | 58 ms | 123 | **153** |
+
+And `r_hip_r_thigh` — 91.0 ms dead time, 4.45 rad/s, the **worst joint in the whole set** — is one of
+the two the catch-step needs. If Stage D stalls, look here first. **Redefining the target for the
+achievable dv band is a legitimate outcome**, not a failure.
+
+### Acceptance
+
+| metric | pass |
+|---|---|
+| `lateral_step_m` | ≥ **0.024 m** at dv 0.2 — the capture point dv/ω, not a convenient number |
+| `foot − CoM` lateral at plant | ≥ the ξ offset for that dv. **The probe currently reports `foot − base`, a different quantity** (`track2_push_recovery_probe.py:98-104`) — report both frames |
+| time from impulse to swing-foot plant | ≤ the budget above |
+| `sat frac` on both hip rolls during recovery | ≤ 0.5 — back at 1.0 means a *new* wall |
+| survival | re-baselined, reported **with survivor counts** (an average over 5 of 64 is weak evidence and must look weak) |
+| **GUI** | operator verdict, verbatim into `TRACK2_LOG.md`. The only test that counts |
+
+---
+
+## Stage E — hardware validation
+
+Blocking prerequisites, in order:
+
+1. **UART soak ≤ 50 ms** (see the parallel track).
+2. **Arm channel map and signs verified by eye**, T7-jog style. Never done, and unverifiable any other
+   way — no arm has a potentiometer, and `plen_pot_calibration.json` carries `policy_joint_name: null`
+   and an untested `sign: 1` for CH12–15. Confirm ±0.15 rad around the defaults (84° / 105° / 10° /
+   165°) stays inside `CMD_CLAMP_DECI 900` and the 600–2400 µs window — two of those sit near a travel
+   end.
+3. **5 V rail measured under load** — the number that sets `torque_derate_range`, currently a guess at
+   (0.8, 1.0). A meter on the servo 5 V terminal while moving is thirty seconds. (Do **not** use the
+   `rail` telemetry field: mux C12 was never wired and its reading is harness crosstalk.)
+4. **Deploy contract v3** written by a **new** `scripts/track2_dump_ref.py`. `scripts/rsl_rl/play.py`
+   is a main-line file and off-limits, and its `--dump_ref` writes a 12-wide file from the main line's
+   joint list.
+5. **Sim-vs-robot re-comparison** — repeat the 25 s hung-up capture and confirm sim now reads ~1.19
+   where the robot reads ~1.19. **This is the direct, measured-vs-measured test of whether Stage B
+   worked**, and it costs one hung-up run.
+
+Then the first ground contact as its own gated step. Order that worked for the walk test: servo power
+OFF for the reflash → verify `raw_len` → `blockers []`, tick, uplink rate → servo power on → pots read
+3500–10500 counts (0–6 counts on all ten means the 5 V rail is dead, **not** a pot fault) →
+hand-wiggle every joint and watch the counts move (a static reading proves nothing) → zero command →
+hold until `gravity` settles to (~0, ~0, −1) → operator confirms posture → harness slackened, not
+removed → manual push. Operator present, hand on the power, UI STOP visible.
+
+The push is uninstrumented — there is no way to measure dv on the robot — so **the hardware acceptance
+is qualitative: the operator's eye.** Record on the floor what has never been measured: friction
+behaviour, foot contact, and a fresh in-loop `/api/obsrec` capture (the existing one is hung-up only,
+and torso gyro z was *wider* on the robot than in sim precisely because a hung robot can spin freely).
+
+---
+
+## Stage F — walking
+
+Warm-start from Stage D; dims match by construction. What changes is **cfg only**: the command
+distribution opens up and the walking terms come back.
+
+**The open bet, say it out loud in the log.** Pure-RL walking failed on this robot before (`60e892c`:
+*"Stage-2 milestone: FORWARD WALKING via residual action space (v10)"* — every earlier run converged to
+a planted-feet shuffle). The wager is that it failed because of the actuator gap the proposal named,
+and that RND plus a faithful actuator net is the combination the proposal intended and that was never
+actually tried together. **If Stage F stalls in the same shuffle, the reference gait is the fallback,
+not a failure of the plan.**
+
+Re-derive `feet_air_time_threshold` against the Stage-B actuator — 0.2 s may be wrong for a servo with
+65 ms of dead time. Baselines: 12-DOF `mean_cmd_scale` peaks ~0.82 and ends 0.759, so **0.85 is not
+reachable**; 0.78+ is baseline-class. Cap iterations ~700 past a warm start — **`--max_iterations` is
+ADDITIVE on a resume, not absolute**.
+
+**Unreconciled target speed:** the proposal targets **≥5 cm/s**; `TRACK2_PLAN.md` v1 targets 2–3 cm/s.
+Decide and record which stands.
+
+---
+
+## Parallel track (no GPU) — the UART downlink tail
+
+On the critical path for Stage E. Downlink gaps climb **74 ms at 25 s → 111 ms at 3 min** against a
+150 ms watchdog, while the measured fall-rate cliff is **50–70 ms** (70 ms = broken gait, 90 ms =
+walking backwards). A 16-joint downlink packet also grows from 53 bytes to roughly 60–67.
+
+Fix is DMA receive or a FIFO threshold on the Zephyr UART. **Do not re-try** in-tick draining (measured
+worse: gaps 7 → 23) or skipping the NOTIFY write_mutex (no difference). **Pass:** three-minute soak
+with `max_cmd_gap_ms` never above 50.
+
+---
+
+## Reference data — measured on the robot, for comparison during retraining
+
+All hung up; the robot has never been on the ground. Full detail in
+`docs/track2/archive/TRACK2_SIM2REAL.md` §6.
+
+**Control loop budget (walking):** policy 99 steps/s · ONNX inference 2.2–2.9 ms · sensor frame age
+6–12 ms · MCU tick 8.3–8.6 ms · uplink 91–96 frames/s · command period 10 ms · PWM quantization ≤10 ms
+· **transport total 26–42 ms**, tail 74 → 111 ms.
+
+**Sensors:** pot noise floor 18–26 counts ≈ **0.006–0.008 rad**. Joint velocity has **no sensor** — it
+is host-side differentiated and filtered from the pots, and an existing ablation showed that
+substituting commands for joint velocity alone makes the robot walk backwards with ×150 falls. IMU
+ranges are **settled**: accel ±2 g; gyro ±250 °/s torso, ±1000 °/s feet. Sim's `lin_acc_b` **includes
+gravity**; the exported ONNX **contains the observation normalizer**, so the board feeds raw physical
+units.
+
+**Observation distribution, robot vs sim (p0.1..p99.9):**
+
+| field | robot | sim |
+|---|---|---|
+| torso gravity z | −1.000 .. −0.994 | −1.041 .. −0.911 |
+| torso gyro z | −2.50 .. 2.54 | −1.7 .. 1.6 |
+| torso accel z | **8.84 .. 11.98** | **−80.5 .. 125.1** |
+| foot accel | **pinned at ±19.613 (±2 g)** | right foot y to ±1513 (217 g) |
+
+**Policy sensitivity to torso tilt** (`grav_x` → p2 command): +0.539→+0.860, +0.219→+0.636,
++0.105→+0.564, −0.224→+0.280. At `grav_x ≈ 0` the robot commands **+0.564** and sim upright commands
+**+0.575** — the policy itself agrees across the boundary. Reproduce with
+`scripts/rsl_rl/grav_tilt_sensitivity.py`; a large slope change after retraining means the behaviour
+changed and is worth understanding.
+
+Torso IMU is physically mounted **11.17° off**, already compensated host-side. Re-measure if the module
+is ever moved.
+
+---
+
+## What NOT to do
+
+- Do not evaluate the push probe above the maximum trained dv — that is the curriculum bug in a
+  different costume.
+- Do not compare anything to survival 0.828 / 0.719 / 0.625 or `lateral_step_m` 0.0094–0.0120. Void.
+- Do not re-validate the robot geometry. URDF, USD and the machine agree; the operator confirmed it.
+- Do not hand-tune `armature`/damping to fake overshoot. That is what the actuator net is for.
+- Do not disable dead code instead of deleting it.
+- Do not change the RND weight and the reward set in the same run.
+- Do not re-tune `entropy_coef` beyond the 12/16 arithmetic. It is solved and was never the limiter.
+- Do not treat a hung-up `pos/cmd` match as ground validation.
+- Do not reduce `projected_gravity` noise, or widen foot gyros to ±2000 °/s (that means recalibration).
+- Do not rebuild terrain, distillation or the TCN student before a policy has stood on the ground.
+- Do not re-litigate, each already measured and dead: in-tick draining; skipping the NOTIFY
+  write_mutex; backlash-alone or servo-speed-alone sweeps (both survive 2.8× and 1 rad/s); PWM
+  frequency as a cause of the twitch (it is the policy's own output); the `rail` telemetry field
+  (harness crosstalk).
+- Do not run two Isaac apps. Do not commit or push.
