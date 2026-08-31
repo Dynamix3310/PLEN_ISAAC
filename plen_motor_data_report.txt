@@ -1,0 +1,468 @@
+calibration: plen_pot_calibration.json (16 channels, created 2026-07-26T06:44:53)
+rom limits:  plen_rom_limits.json (16 channels, created 2026-07-29T17:30:51)
+traces:      plen_servo_traces.jsonl (1678 lines, 0 unparseable)
+contents:    P1=408, P2=160, P3=520, P4=270, P6=217, P8=30, operator_note=2, program_end=31, program_start=31, session_start=9
+
+==============================================================================
+COLLAPSED SIGNAL -- these traces are not data
+==============================================================================
+29 traces never rose above 500 ADC counts. Full length, no
+error anywhere: nothing in the capture path knows what the rail is doing, so these
+were recorded and stored exactly like good ones. Excluded from everything below.
+
+  channels affected: [2]
+  first: 2026-07-29T13:15:53   last: 2026-07-29T13:17:36
+
+  ONE CHANNEL ONLY -- so this is that channel's wiper or mux line, NOT the 5 V
+  rail. A dead rail takes all ten down together and reads a FLAT 0-11 counts;
+  a single collapsed channel still tracks the commanded motion, just attenuated
+  (tens of counts instead of thousands) -- which is a large series resistance,
+  i.e. a bad contact. Check the solder joint on that servo's wiper lead and its
+  mux input. That joint's feedback is in the policy's closed loop.
+
+==============================================================================
+feedback_lag_s  -- THE ONE FITTED PARAMETER IN THE SERVO MODEL
+==============================================================================
+measured as overshoot_distance / arrival_speed, per step. sim: fitted per joint against
+swing amplitude, never measured.
+
+345 of 376 step traces tracked their command as well as that
+joint does at 15 deg (within 80%) and are used below. The other
+31 collapsed as the commanded amplitude grew -- a mechanical stop, see the
+travel table -- and are excluded, not averaged in.
+
+ ch joint                    n         lag ms   overshoot %   ring ms trunc
+  1 r_hip_r_thigh           38    21.7+- 12.4      8.0+- 4.8      1514    20
+  2 r_thigh_r_knee          11    47.0+- 97.1     33.9+-27.8      1508     6
+  3 r_knee_r_shin           40    14.7+-  3.6      4.2+- 5.6      1314     3
+  4 r_shin_r_ankle          40     nan+-  0.0      4.1+- 2.1      1487    10
+  5 r_ankle_r_foot          40    12.1+- 17.6      2.3+- 3.9      1220     4
+  7 l_hip_l_thigh           23    22.6+- 23.2     15.0+-11.3      1511     7
+  8 l_thigh_l_knee          37    32.4+- 10.1      4.8+- 9.0      1515     6
+  9 l_knee_l_shin           40    16.6+- 39.0      4.5+- 9.3      1474    11
+ 10 l_shin_l_ankle          39    32.6+- 25.2      9.3+- 8.0      1541    20
+ 11 l_ankle_l_foot          37     7.6+-  0.5      2.0+- 1.8      1204     2
+
+  RANGE 7.6-47.0 ms, median 21.7 ms
+  -> use these as feedback_lag_s per joint; the sim's fitted column is replaced.
+
+  'trunc' counts traces still ringing when the window closed: those ring_ms values
+  are LOWER BOUNDS. If it is not 0, re-run with a longer ring_ms.
+
+==============================================================================
+overshoot asymmetry by direction (gravity on a hung joint)
+==============================================================================
+ ch joint                       up %    down %   ratio
+  1 r_hip_r_thigh                9.9       6.9    1.45
+  2 r_thigh_r_knee              50.2       8.8    5.67
+  3 r_knee_r_shin                3.4       4.6    0.74
+  4 r_shin_r_ankle               4.1       3.9    1.06
+  5 r_ankle_r_foot               3.6       1.3    2.70
+  7 l_hip_l_thigh               23.0       7.4    3.11
+  8 l_thigh_l_knee               8.7       3.5    2.49
+  9 l_knee_l_shin                6.7       4.1    1.61
+ 10 l_shin_l_ankle              11.5       7.5    1.53
+ 11 l_ankle_l_foot               1.1       3.3    0.35
+
+  A large ratio means the hung-up bench UNDER-represents one direction. The sim is
+  symmetric; on the ground the gravity vector differs again. Flag, do not average.
+
+==============================================================================
+MECHANICAL TRAVEL -- how far each joint actually goes when asked for more
+==============================================================================
+The bench asks for 15/30/60/90 deg. Where the achieved travel stops growing with the
+commanded amplitude, that is the joint's real range, measured -- not a URDF value.
+
+ ch joint                      cmd15    cmd30    cmd60    cmd90  max deg  max rad
+  1 r_hip_r_thigh               12.5     25.4     48.3     53.2     53.2    0.928
+  2 r_thigh_r_knee              11.0        -        -     84.1     84.1    1.469
+  3 r_knee_r_shin               10.4     24.4     52.5     72.5     72.5    1.266
+  4 r_shin_r_ankle              10.8     25.7     51.9     76.3     76.3    1.332
+  5 r_ankle_r_foot              12.3     27.6     57.6     83.6     83.6    1.459
+  7 l_hip_l_thigh               11.1     22.9     34.6     48.2     48.2    0.841
+  8 l_thigh_l_knee              13.0     27.0     46.0     70.0     70.0    1.222
+  9 l_knee_l_shin               11.3     24.2     55.6     81.8     81.8    1.428
+ 10 l_shin_l_ankle               8.6     21.0     45.8     72.6     72.6    1.267
+ 11 l_ankle_l_foot              12.5     29.5     58.6     83.5     83.5    1.458
+
+  Read the row left to right: once the number stops tracking the command, the joint
+  is on its stop. Half of that max is the +- limit to compare against the URDF.
+  (TRACK2_PLAN's hip-roll wall was exactly this kind of error in the other
+  direction -- a URDF limit far tighter than the machine.)
+
+==============================================================================
+dead time / t10 / t90 / loaded speed  -- vs the 2026-07-26 calibration
+==============================================================================
+ ch joint                           dead ms   t90 ms        speed rad/s
+  1 r_hip_r_thigh             40.1 (was  91.0)    118.0     4.57 (was 4.446)
+  2 r_thigh_r_knee            38.2 (was  66.6)     97.6     2.11 (was 7.037)
+  3 r_knee_r_shin             50.0 (was  73.7)    126.2     7.66 (was 6.052)
+  4 r_shin_r_ankle            53.0 (was  63.8)    152.5     5.02 (was 5.652)
+  5 r_ankle_r_foot            29.9 (was  63.4)    134.2     7.14 (was 9.134)
+  7 l_hip_l_thigh             25.5 (was  84.7)    113.6     3.90 (was 4.689)
+  8 l_thigh_l_knee            35.4 (was 56.66)    129.0     4.94 (was 5.172)
+  9 l_knee_l_shin             39.0 (was  41.7)    133.1     8.33 (was 5.993)
+ 10 l_shin_l_ankle            62.2 (was  96.3)    136.9     6.51 (was 6.877)
+ 11 l_ankle_l_foot            31.0 (was  40.5)    120.4     6.61 (was  7.59)
+
+  sim assumes loaded speed 10.47 rad/s (no-load).
+  sample rate actually achieved: 180 Hz (179-303).
+
+==============================================================================
+BENCH_SPREAD  -- within-joint vs between-joint variance (sim: +-40 %)
+==============================================================================
+the sim's claim is that joint-to-joint differences are FIXED and repeatable, so that
+randomising around each joint's own centre is the right model. This is that check.
+
+  loaded speed   within-joint  10.9 %   between-joint  19.7 %   NOT SEPARABLE   (8 cells)
+  feedback lag   within-joint  38.5 %   between-joint  42.1 %   NOT SEPARABLE   (4 cells)
+  overshoot      within-joint  25.4 %   between-joint  72.6 %   SEPARABLE   (8 cells)
+
+  SEPARABLE means per-joint centres are real and worth conditioning on. NOT SEPARABLE
+  means repeat-to-repeat scatter swamps the joint identity, and per-joint centres would
+  be fitting noise -- in which case one shared distribution is the honest model.
+
+==============================================================================
+backlash_rad  -- reversal staircase (P3)
+==============================================================================
+
+  (P3 ran at [1.0, 2.5] s settle; using the 2.5 s pass only, 130 of 520 points)
+ ch joint                    loop rad  loop deg  2026-07-26  pts
+  1 r_hip_r_thigh              0.0666     3.814      0.0547    6
+  2 r_thigh_r_knee             0.0369     2.112      0.0468    6
+  3 r_knee_r_shin              0.0403     2.309      0.0388    6
+  4 r_shin_r_ankle             0.0323     1.851      0.0686    6
+  5 r_ankle_r_foot             0.0336     1.927      0.0307    6
+  7 l_hip_l_thigh              0.0260     1.489      0.0321    6
+  8 l_thigh_l_knee             0.0276     1.581      0.0489    6
+  9 l_knee_l_shin              0.0319     1.826      0.0345    6
+ 10 l_shin_l_ankle             0.0434     2.487      0.0372    6
+ 11 l_ankle_l_foot             0.0193     1.106      0.0260    6
+
+  RANGE 0.0193-0.0666 rad; sim deadband_rad = 0.038
+
+  SETTLE CHECK: P3 waited 2.50 s per rung; P1 measured a median ring-down
+  of 1453 ms on the same joints.
+
+==============================================================================
+servo_error_deadband_rad  -- minimum-motion staircase (P4). sim: 0.017 rad, never measured
+==============================================================================
+ ch joint                   raw thr deg  -backlash/2      rad  vs 0.017
+  1 r_hip_r_thigh                 2.968        1.061   0.0185     1.09x
+  2 r_thigh_r_knee                1.759        0.703   0.0123     0.72x
+  3 r_knee_r_shin                 1.723        0.569   0.0099     0.58x
+  4 r_shin_r_ankle            one-sided  (every rung moved: ladder does not bracket it)
+  5 r_ankle_r_foot                0.288       -0.675  -0.0118    -0.69x
+  7 l_hip_l_thigh                 1.595        0.850   0.0148     0.87x
+  8 l_thigh_l_knee                1.480        0.690   0.0120     0.71x
+  9 l_knee_l_shin                 1.442        0.528   0.0092     0.54x
+ 10 l_shin_l_ankle            one-sided  (every rung moved: ladder does not bracket it)
+ 11 l_ankle_l_foot                0.813        0.261   0.0045     0.27x
+
+  RAW is what the pot sees and is an UPPER BOUND: the pot sits on the load side of
+  the gear lash, so its error is biased high by ~half the play, in the before-read
+  and the after-read alike (it does not cancel). The corrected column subtracts
+  P3's half-loop and is the number to compare against 0.017 rad.
+
+==============================================================================
+noise floor / creep / buzz  -- 30 s stationary hold (P6)
+==============================================================================
+ ch joint                   buzz sd cnt  buzz rad  creep cnt  creep rad  win
+  1 r_hip_r_thigh                  19.1    0.0052        2.9     0.0008   24
+  2 r_thigh_r_knee                 19.5    0.0060        2.4     0.0007   24
+  3 r_knee_r_shin                  19.0    0.0052        4.3     0.0012   24
+  4 r_shin_r_ankle                 25.8    0.0066        7.1     0.0018   24
+  5 r_ankle_r_foot                 19.0    0.0051        2.8     0.0008   24
+  7 l_hip_l_thigh                  19.2    0.0056        3.8     0.0011   24
+  8 l_thigh_l_knee                 19.7    0.0051        2.5     0.0007   24
+  9 l_knee_l_shin                  19.1    0.0053        3.1     0.0009   24
+ 10 l_shin_l_ankle                 19.3    0.0052        4.0     0.0011   13
+ 11 l_ankle_l_foot                 18.5    0.0049        3.0     0.0008   12
+
+  buzz = within-window sd (residual oscillation while holding). The documented pot
+  noise floor is 18-26 counts; anything well above that is the JOINT moving, not the
+  sensor. creep = drift of the per-window mean across the hold.
+
+==============================================================================
+feedback_lag_s, second and independent estimate  -- sine sweep (P2)
+==============================================================================
+
+  CH1 r_hip_r_thigh  [+-30.0 deg = +-0.524 rad, symmetric reach +-0.436 rad -- CLIPPED by 0.087 rad: this gain is a clipped command, not a tracking ratio (clip alone predicts 0.83)]
+      f Hz    gain  phase deg   lag ms
+      0.30   0.674      -10.3     95.2
+      0.30   0.745       -9.5     88.2
+      0.30   0.714       -8.9     82.0
+      0.50   0.801      -15.3     84.8
+      0.50   0.833      -15.6     86.5
+      0.50   0.824      -15.0     83.6
+      0.80   0.830      -22.3     77.3
+      0.80   0.833      -21.8     75.6
+      1.20   0.848      -30.2     70.0
+      1.20   0.824      -29.8     69.0
+      1.80   0.841      -41.3     63.8
+      1.80   0.828      -41.8     64.6
+      2.50   0.810      -55.4     61.6
+      2.50   0.801      -55.8     62.0
+      3.20   0.744      -72.1     62.6
+      3.20   0.763      -73.1     63.4
+      4.00   0.608      -95.0     66.0
+      4.00   0.653      -97.2     67.5
+    -> total phase lag: median 63.6 ms (>=1.5 Hz; all frequencies 69.5 ms)
+    -> step: dead time 40.1 + feedback lag 21.7 = 61.8 ms
+    -> AGREEMENT: within 3 %
+
+  CH1 r_hip_r_thigh  [+-22.9 deg = +-0.400 rad, symmetric reach +-0.436 rad -- inside travel]
+      f Hz    gain  phase deg   lag ms
+      0.30   0.824      -11.3    104.9
+      0.50   0.896      -16.5     91.6
+      0.80   0.879      -23.0     80.0
+      1.20   0.873      -31.9     73.8
+      1.80   0.847      -41.7     64.4
+      2.50   0.871      -56.4     62.6
+      3.20   0.795      -73.2     63.5
+      4.00   0.855      -91.2     63.4
+    -> total phase lag: median 63.4 ms (>=1.5 Hz; all frequencies 69.1 ms)
+    -> step: dead time 40.1 + feedback lag 21.7 = 61.8 ms
+    -> AGREEMENT: within 3 %
+
+  CH2 r_thigh_r_knee  [+-30.0 deg = +-0.524 rad, symmetric reach +-0.873 rad -- inside travel]
+      f Hz    gain  phase deg   lag ms
+      0.30   0.945       -7.6     70.1
+      0.30   0.922       -7.7     70.9
+      0.50   0.963      -11.9     66.2
+      0.50   0.958      -12.6     70.1
+      0.80   0.943      -17.8     61.9
+      0.80   0.976      -16.7     58.0
+      1.20   0.946      -25.3     58.5
+      1.20   0.940      -25.7     59.4
+      1.80   0.939      -35.3     54.4
+      1.80   0.931      -35.0     54.1
+      2.50   0.914      -47.9     53.3
+      2.50   0.908      -49.0     54.5
+      3.20   0.911      -62.1     53.9
+      3.20   0.894      -62.3     54.1
+      4.00   0.825      -82.1     57.0
+      4.00   0.780      -83.8     58.2
+    -> total phase lag: median 54.2 ms (>=1.5 Hz; all frequencies 58.1 ms)
+    -> step: dead time 38.2 + feedback lag 47.0 = 85.2 ms
+    -> AGREEMENT: DISAGREE by 36 % -- report this, do not average
+
+  CH3 r_knee_r_shin  [+-30.0 deg = +-0.524 rad, symmetric reach +-0.698 rad -- inside travel]
+      f Hz    gain  phase deg   lag ms
+      0.30   0.924       -8.0     73.9
+      0.30   0.934       -7.7     70.9
+      0.50   0.936      -11.7     64.7
+      0.50   0.943      -11.3     62.5
+      0.80   0.949      -18.0     62.4
+      0.80   0.947      -17.3     60.0
+      1.20   0.949      -24.6     57.0
+      1.20   0.948      -24.7     57.2
+      1.80   0.924      -36.3     55.9
+      1.80   0.927      -35.3     54.4
+      2.50   0.899      -48.3     53.6
+      2.50   0.906      -49.6     55.2
+      3.20   0.875      -63.7     55.3
+      3.20   0.875      -60.7     52.7
+      4.00   0.825      -85.7     59.5
+      4.00   0.852      -82.6     57.4
+    -> total phase lag: median 55.2 ms (>=1.5 Hz; all frequencies 57.3 ms)
+    -> step: dead time 50.0 + feedback lag 14.7 = 64.7 ms
+    -> AGREEMENT: within 15 %
+
+  CH4 r_shin_r_ankle  [+-30.0 deg = +-0.524 rad, symmetric reach +-0.785 rad -- inside travel]
+      f Hz    gain  phase deg   lag ms
+      0.30   0.908       -9.0     83.6
+      0.30   0.911       -8.9     82.4
+      0.50   0.922      -11.9     66.2
+      0.50   0.911      -11.8     65.7
+      0.80   0.920      -16.6     57.6
+      0.80   0.919      -16.3     56.8
+      1.20   0.924      -24.1     55.7
+      1.20   0.924      -23.4     54.1
+      1.80   0.897      -34.3     52.9
+      1.80   0.899      -34.8     53.8
+      2.50   0.811      -53.3     59.2
+      2.50   0.815      -53.1     58.9
+      3.20   0.658      -75.9     65.9
+      3.20   0.676      -73.4     63.7
+      4.00   0.613      -94.4     65.5
+      4.00   0.587      -91.9     63.9
+    -> total phase lag: median 61.5 ms (>=1.5 Hz; all frequencies 61.5 ms)
+    -> step: dead time 53.0 + feedback lag nan = nan ms
+
+  CH5 r_ankle_r_foot  [+-30.0 deg = +-0.524 rad, symmetric reach +-0.489 rad -- CLIPPED by 0.035 rad: this gain is a clipped command, not a tracking ratio (clip alone predicts 0.93)]
+      f Hz    gain  phase deg   lag ms
+      0.30   0.961       -7.1     65.3
+      0.30   0.962       -7.1     65.4
+      0.50   0.975      -10.9     60.5
+      0.50   0.974      -10.5     58.6
+      0.80   0.977      -16.8     58.3
+      0.80   0.980      -17.0     58.9
+      1.20   0.975      -24.5     56.8
+      1.20   0.980      -24.3     56.3
+      1.80   0.962      -36.4     56.2
+      1.80   0.964      -35.3     54.6
+      2.50   0.935      -49.7     55.2
+      2.50   0.917      -47.7     53.0
+      3.20   0.877      -63.4     55.0
+      3.20   0.891      -63.2     54.9
+      4.00   0.818      -83.8     58.2
+      4.00   0.836      -84.4     58.6
+    -> total phase lag: median 55.1 ms (>=1.5 Hz; all frequencies 57.5 ms)
+    -> step: dead time 29.9 + feedback lag 12.1 = 42.0 ms
+    -> AGREEMENT: within 24 %
+
+  CH5 r_ankle_r_foot  [+-22.9 deg = +-0.400 rad, symmetric reach +-0.489 rad -- inside travel]
+      f Hz    gain  phase deg   lag ms
+      0.30   0.972       -7.6     70.0
+      0.50   0.978      -11.2     62.0
+      0.80   0.981      -17.5     60.6
+      1.20   0.964      -24.9     57.6
+      1.80   0.957      -35.6     55.0
+      2.50   0.944      -48.5     53.9
+      3.20   0.877      -61.1     53.0
+      4.00   0.849      -79.6     55.3
+    -> total phase lag: median 54.5 ms (>=1.5 Hz; all frequencies 56.4 ms)
+    -> step: dead time 29.9 + feedback lag 12.1 = 42.0 ms
+    -> AGREEMENT: within 23 %
+
+  CH7 l_hip_l_thigh  [+-30.0 deg = +-0.524 rad, symmetric reach +-0.436 rad -- CLIPPED by 0.087 rad: this gain is a clipped command, not a tracking ratio (clip alone predicts 0.83)]
+      f Hz    gain  phase deg   lag ms
+      0.30   0.799       -5.0     46.5
+      0.30   0.825       -5.3     49.2
+      0.50   0.809      -11.2     62.3
+      0.50   0.829      -11.9     66.4
+      0.80   0.857      -18.1     62.9
+      0.80   0.873      -17.1     59.3
+      1.20   0.865      -24.4     56.5
+      1.20   0.875      -24.8     57.5
+      1.80   0.872      -36.3     56.1
+      1.80   0.879      -33.4     51.5
+      2.50   0.844      -47.3     52.5
+      2.50   0.858      -48.3     53.7
+      3.20   0.884      -64.0     55.5
+      3.20   0.732      -74.4     64.6
+      4.00   0.790      -91.1     63.3
+      4.00   0.694      -86.4     60.0
+    -> total phase lag: median 55.8 ms (>=1.5 Hz; all frequencies 57.0 ms)
+    -> step: dead time 25.5 + feedback lag 22.6 = 48.1 ms
+    -> AGREEMENT: within 14 %
+
+  CH7 l_hip_l_thigh  [+-22.9 deg = +-0.400 rad, symmetric reach +-0.436 rad -- inside travel]
+      f Hz    gain  phase deg   lag ms
+      0.30   0.841       -7.4     68.6
+      0.50   0.867      -11.8     65.5
+      0.80   0.872      -18.2     63.4
+      1.20   0.901      -26.6     61.5
+      1.80   0.883      -35.6     54.9
+      2.50   0.860      -48.6     54.1
+      3.20   0.955      -64.2     55.8
+      4.00   0.865      -87.9     61.1
+    -> total phase lag: median 55.3 ms (>=1.5 Hz; all frequencies 61.3 ms)
+    -> step: dead time 25.5 + feedback lag 22.6 = 48.1 ms
+    -> AGREEMENT: within 13 %
+
+  CH8 l_thigh_l_knee  [+-30.0 deg = +-0.524 rad, symmetric reach +-1.396 rad -- inside travel]
+      f Hz    gain  phase deg   lag ms
+      0.30   0.868       -5.7     53.2
+      0.30   0.849       -5.5     50.6
+      0.50   0.903      -10.8     60.0
+      0.50   0.891      -10.8     60.1
+      0.80   0.913      -16.9     58.5
+      0.80   0.876      -17.5     60.9
+      1.20   0.873      -25.1     58.2
+      1.20   0.872      -24.2     56.1
+      1.80   0.840      -33.6     51.8
+      1.80   0.886      -33.4     51.5
+      2.50   0.531      -50.5     56.1
+      2.50   0.836      -47.6     52.8
+      3.20   0.789      -62.1     53.9
+      4.00   0.789      -78.5     54.5
+    -> total phase lag: median 53.4 ms (>=1.5 Hz; all frequencies 55.3 ms)
+    -> step: dead time 35.4 + feedback lag 32.4 = 67.8 ms
+    -> AGREEMENT: within 21 %
+
+  CH9 l_knee_l_shin  [+-30.0 deg = +-0.524 rad, symmetric reach +-0.733 rad -- inside travel]
+      f Hz    gain  phase deg   lag ms
+      0.30   0.958       -8.0     73.8
+      0.50   0.954      -11.8     65.8
+      0.80   0.978      -16.6     57.6
+      1.20   0.957      -23.5     54.4
+      1.80   0.928      -34.9     53.9
+      2.50   0.924      -48.9     54.4
+      3.20   0.863      -61.8     53.7
+      4.00   0.798      -81.5     56.6
+    -> total phase lag: median 54.1 ms (>=1.5 Hz; all frequencies 55.5 ms)
+    -> step: dead time 39.0 + feedback lag 16.6 = 55.6 ms
+    -> AGREEMENT: within 3 %
+
+  CH10 l_shin_l_ankle  [+-30.0 deg = +-0.524 rad, symmetric reach +-0.785 rad -- inside travel]
+      f Hz    gain  phase deg   lag ms
+      0.30   0.919       -8.2     75.6
+      0.50   0.930      -12.6     70.1
+      0.80   0.933      -18.1     62.8
+      1.20   0.924      -25.1     58.1
+      1.80   0.876      -38.6     59.5
+      2.50   0.865      -51.1     56.7
+      3.20   0.795      -63.2     54.9
+      4.00   0.743      -85.3     59.2
+    -> total phase lag: median 58.0 ms (>=1.5 Hz; all frequencies 59.4 ms)
+    -> step: dead time 62.2 + feedback lag 32.6 = 94.8 ms
+    -> AGREEMENT: DISAGREE by 39 % -- report this, do not average
+
+  CH11 l_ankle_l_foot  [+-30.0 deg = +-0.524 rad, symmetric reach +-0.524 rad -- inside travel]
+      f Hz    gain  phase deg   lag ms
+      0.30   0.986       -7.3     67.6
+      0.50   0.991      -10.4     58.0
+      0.80   0.994      -14.1     48.9
+      1.20   0.987      -21.0     48.5
+      1.80   0.983      -31.1     48.0
+      2.50   0.930      -47.7     53.0
+      3.20   0.795      -69.5     60.3
+      4.00   0.650      -88.5     61.5
+    -> total phase lag: median 56.7 ms (>=1.5 Hz; all frequencies 55.5 ms)
+    -> step: dead time 31.0 + feedback lag 7.6 = 38.6 ms
+    -> AGREEMENT: within 32 %
+
+==============================================================================
+armature / joint_friction_range  -- free decay (P8)
+==============================================================================
+ ch joint                   start deg  moved deg   t90 s  peak deg/s
+  1 r_hip_r_thigh                84.3       0.48    0.06        73.4
+  2 r_thigh_r_knee              118.5       7.92    0.31       315.5
+  3 r_knee_r_shin               150.1       0.40    0.04        39.2
+  4 r_shin_r_ankle              159.6       0.12    0.02        52.3
+  5 r_ankle_r_foot              132.5       0.27    0.05        26.2
+  7 l_hip_l_thigh                99.5      12.83    0.43       137.8
+  8 l_thigh_l_knee              122.5       3.53    0.23       147.7
+  9 l_knee_l_shin                92.3       2.49    0.33       100.4
+ 10 l_shin_l_ankle              138.4       0.05    0.02        47.1
+ 11 l_ankle_l_foot              120.7       0.04    0.00        26.0
+
+  Joints that did NOT fall when limp: [1, 3, 4, 5, 10, 11]
+  That is a real bound, not a failed capture: static friction at that pose
+  exceeds the gravity torque there. It bounds joint_friction_range from below.
+
+  A single gravity-driven fall cannot separate inertia from friction without a
+  known torque. These traces constrain the pair; they do not determine `armature`
+  (2e-05) on their own. Say so rather than quoting a fitted number.
+
+==============================================================================
+saturation_effort / effort_limit / torque_derate_range  -- TORQUE
+==============================================================================
+NOT MEASURED, and not measurable with this rig.
+  This robot has no torque sensor and no current sense; the `rail` telemetry field is
+  harness crosstalk (mux C12 was never wired). Nothing in captures 1-8 touches torque.
+  Consequently saturation_effort = 0.19 Nm, effort_limit = 0.18 Nm and
+  torque_derate_range = (0.8, 1.0) REMAIN GUESSES, and the sim keeps fitting against
+  kinematic targets -- the current, documented method.
+  Cheapest way to change that: a lever arm and a kitchen scale on one DETACHED servo
+  gives stall torque and the torque-speed line for a few dollars.
+
+==============================================================================
+P7 downlink gap distribution
+==============================================================================
+NOT IN THIS FILE. P7 belongs to the T10 walk app, which owns the 100 Hz downlink; T9 has
+no downlink to soak. `transport_delay_range_ms` = 26-42 and the drop-out process remain
+as they were.
+

@@ -1,0 +1,755 @@
+{
+  "schema": "plen_rom_v1",
+  "created": "2026-07-29T17:30:51",
+  "source": "T11 range-of-motion app (deploy/unoq_bringup/t11_rom_app), commanded-angle method -- no potentiometer, no ADC fit",
+  "method": "Operator jogged each PCA9685 channel until the joint stopped following its command or began to bind, and marked that commanded angle. rad = (deg - default_deg) * sign * pi/180.",
+  "origins_measured": "2026-07-25 (post wiper surgery); mirrors DEFAULT_DEG in sketch.ino",
+  "urdf_snapshot": "source/PLEN_ISSAC/urdf/plen.urdf @ e43af06",
+  "margin_rad": 0.05,
+  "command_clamps": {
+    "mcu_cmd_clamp_deg": 90,
+    "host_clip_rad": 1.6,
+    "pulse_range_deg": [
+      0,
+      180
+    ],
+    "pulse_us": [
+      600,
+      2400
+    ]
+  },
+  "complete_channels": 16,
+  "undriven_urdf_joints": [
+    {
+      "urdf_joint": "re_servo_r_elbow",
+      "urdf_current": [
+        -0.2,
+        0.35
+      ],
+      "reason": "no servo fitted on this robot -- not measurable by this app"
+    },
+    {
+      "urdf_joint": "le_servo_l_elbow",
+      "urdf_current": [
+        -0.35,
+        0.2
+      ],
+      "reason": "no servo fitted on this robot -- not measurable by this app"
+    }
+  ],
+  "caveats": [
+    "These are MECHANICAL TRAVEL limits (servo stop + linkage), not a recommended usage range. TRACK2_SIM2REAL.md (1d) makes the same point about the hand-push survey.",
+    "The joint was driven to its stop by the motor, not pushed by hand. A mark taken while the servo was still straining reads wider than the true stop.",
+    "suggested_rad is measured_rad shrunk by margin_rad and intersected with the command path's own clamps (MCU +-90 deg, host clip_rad 1.6).",
+    "clipped_by_pulse_range = the mark sits at 0 or 180 deg, i.e. the 600-2400 us pulse window ran out before the mechanism did. That channel's travel is a LOWER BOUND.",
+    "CH12-15 (arms): the channel->URDF-joint map and the sign are by inspection, never verified on the robot (TRACK2_PLAN.md's arm task). sign_verified says so per channel; a wrong sign swaps which end is lower and which is upper.",
+    "The two elbows are revolute in the URDF but have no servo, so nothing here constrains them.",
+    "Every number is a difference against default_deg. If the mechanical origins moved, re-measure them with T7 before believing this file."
+  ],
+  "channels": [
+    {
+      "channel": 0,
+      "joint_name": "右髖偏航",
+      "urdf_joint": "rb_servo_r_hip",
+      "policy_index": 1,
+      "policy_joint_name": "rb_servo_r_hip",
+      "default_deg": 85,
+      "sign": -1,
+      "sign_verified": true,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 30,
+      "marked_hi_deg": 160,
+      "marked_lo_at": "2026-07-29T17:30:43",
+      "marked_hi_at": "2026-07-29T17:30:12",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": false,
+      "command_reachable_deg": [
+        0,
+        175
+      ],
+      "command_reachable_rad": [
+        -1.5708,
+        1.4835
+      ],
+      "urdf_current": [
+        -1.57,
+        1.57
+      ],
+      "measured_rad": [
+        -1.309,
+        0.9599
+      ],
+      "measured_travel_rad": 2.2689,
+      "suggested_rad": [
+        -1.259,
+        0.9099
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "channel": 1,
+      "joint_name": "右髖翻滾",
+      "urdf_joint": "r_hip_r_thigh",
+      "policy_index": 3,
+      "policy_joint_name": "r_hip_r_thigh",
+      "default_deg": 60,
+      "sign": 1,
+      "sign_verified": true,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 30,
+      "marked_hi_deg": 85,
+      "marked_lo_at": "2026-07-29T17:18:19",
+      "marked_hi_at": "2026-07-29T17:18:35",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": false,
+      "command_reachable_deg": [
+        0,
+        150
+      ],
+      "command_reachable_rad": [
+        -1.0472,
+        1.5708
+      ],
+      "urdf_current": [
+        -0.15,
+        1.5
+      ],
+      "measured_rad": [
+        -0.5236,
+        0.4363
+      ],
+      "measured_travel_rad": 0.9599,
+      "suggested_rad": [
+        -0.4736,
+        0.3863
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.3236,
+        0.0
+      ]
+    },
+    {
+      "channel": 2,
+      "joint_name": "右髖俯仰",
+      "urdf_joint": "r_thigh_r_knee",
+      "policy_index": 5,
+      "policy_joint_name": "r_thigh_r_knee",
+      "default_deg": 95,
+      "sign": 1,
+      "sign_verified": true,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 35,
+      "marked_hi_deg": 145,
+      "marked_lo_at": "2026-07-29T17:19:25",
+      "marked_hi_at": "2026-07-29T17:21:28",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": false,
+      "command_reachable_deg": [
+        5,
+        180
+      ],
+      "command_reachable_rad": [
+        -1.5708,
+        1.4835
+      ],
+      "urdf_current": [
+        -0.95,
+        0.75
+      ],
+      "measured_rad": [
+        -1.0472,
+        0.8727
+      ],
+      "measured_travel_rad": 1.9199,
+      "suggested_rad": [
+        -0.9972,
+        0.8227
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.0472,
+        0.0727
+      ]
+    },
+    {
+      "channel": 3,
+      "joint_name": "右膝",
+      "urdf_joint": "r_knee_r_shin",
+      "policy_index": 7,
+      "policy_joint_name": "r_knee_r_shin",
+      "default_deg": 125,
+      "sign": 1,
+      "sign_verified": true,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 0,
+      "marked_hi_deg": 165,
+      "marked_lo_at": "2026-07-29T17:22:25",
+      "marked_hi_at": "2026-07-29T17:22:08",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": true,
+      "command_reachable_deg": [
+        35,
+        180
+      ],
+      "command_reachable_rad": [
+        -1.5708,
+        0.9599
+      ],
+      "urdf_current": [
+        -0.9,
+        0.3
+      ],
+      "measured_rad": [
+        -2.1817,
+        0.6981
+      ],
+      "measured_travel_rad": 2.8798,
+      "suggested_rad": [
+        -1.5708,
+        0.6481
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.6708,
+        0.3481
+      ]
+    },
+    {
+      "channel": 4,
+      "joint_name": "右踝俯仰",
+      "urdf_joint": "r_shin_r_ankle",
+      "policy_index": 9,
+      "policy_joint_name": "r_shin_r_ankle",
+      "default_deg": 135,
+      "sign": 1,
+      "sign_verified": true,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 60,
+      "marked_hi_deg": 180,
+      "marked_lo_at": "2026-07-29T17:23:21",
+      "marked_hi_at": "2026-07-29T17:22:36",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": true,
+      "command_reachable_deg": [
+        45,
+        180
+      ],
+      "command_reachable_rad": [
+        -1.5708,
+        0.7854
+      ],
+      "urdf_current": [
+        -0.95,
+        1.2
+      ],
+      "measured_rad": [
+        -1.309,
+        0.7854
+      ],
+      "measured_travel_rad": 2.0944,
+      "suggested_rad": [
+        -1.259,
+        0.7354
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.309,
+        0.0
+      ]
+    },
+    {
+      "channel": 5,
+      "joint_name": "右踝翻滾",
+      "urdf_joint": "r_ankle_r_foot",
+      "policy_index": 11,
+      "policy_joint_name": "r_ankle_r_foot",
+      "default_deg": 107,
+      "sign": 1,
+      "sign_verified": true,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 0,
+      "marked_hi_deg": 135,
+      "marked_lo_at": "2026-07-29T17:23:53",
+      "marked_hi_at": "2026-07-29T17:23:42",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": true,
+      "command_reachable_deg": [
+        17,
+        180
+      ],
+      "command_reachable_rad": [
+        -1.5708,
+        1.2741
+      ],
+      "urdf_current": [
+        -0.8,
+        0.4
+      ],
+      "measured_rad": [
+        -1.8675,
+        0.4887
+      ],
+      "measured_travel_rad": 2.3562,
+      "suggested_rad": [
+        -1.5708,
+        0.4387
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.7708,
+        0.0387
+      ]
+    },
+    {
+      "channel": 6,
+      "joint_name": "左髖偏航",
+      "urdf_joint": "lb_servo_l_hip",
+      "policy_index": 0,
+      "policy_joint_name": "lb_servo_l_hip",
+      "default_deg": 110,
+      "sign": -1,
+      "sign_verified": true,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 5,
+      "marked_hi_deg": 140,
+      "marked_lo_at": "2026-07-29T17:24:27",
+      "marked_hi_at": "2026-07-29T17:24:14",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": false,
+      "command_reachable_deg": [
+        20,
+        180
+      ],
+      "command_reachable_rad": [
+        -1.2217,
+        1.5708
+      ],
+      "urdf_current": [
+        -1.57,
+        1.57
+      ],
+      "measured_rad": [
+        -0.5236,
+        1.8326
+      ],
+      "measured_travel_rad": 2.3562,
+      "suggested_rad": [
+        -0.4736,
+        1.5708
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.0,
+        0.0008
+      ]
+    },
+    {
+      "channel": 7,
+      "joint_name": "左髖翻滾",
+      "urdf_joint": "l_hip_l_thigh",
+      "policy_index": 2,
+      "policy_joint_name": "l_hip_l_thigh",
+      "default_deg": 75,
+      "sign": 1,
+      "sign_verified": true,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 50,
+      "marked_hi_deg": 115,
+      "marked_lo_at": "2026-07-29T17:25:09",
+      "marked_hi_at": "2026-07-29T17:24:59",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": false,
+      "command_reachable_deg": [
+        0,
+        165
+      ],
+      "command_reachable_rad": [
+        -1.309,
+        1.5708
+      ],
+      "urdf_current": [
+        -1.5,
+        0.15
+      ],
+      "measured_rad": [
+        -0.4363,
+        0.6981
+      ],
+      "measured_travel_rad": 1.1345,
+      "suggested_rad": [
+        -0.3863,
+        0.6481
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.0,
+        0.4981
+      ]
+    },
+    {
+      "channel": 8,
+      "joint_name": "左髖俯仰",
+      "urdf_joint": "l_thigh_l_knee",
+      "policy_index": 4,
+      "policy_joint_name": "l_thigh_l_knee",
+      "default_deg": 100,
+      "sign": 1,
+      "sign_verified": true,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 20,
+      "marked_hi_deg": 180,
+      "marked_lo_at": "2026-07-29T17:25:34",
+      "marked_hi_at": "2026-07-29T17:26:09",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": true,
+      "command_reachable_deg": [
+        10,
+        180
+      ],
+      "command_reachable_rad": [
+        -1.5708,
+        1.3963
+      ],
+      "urdf_current": [
+        -0.75,
+        0.95
+      ],
+      "measured_rad": [
+        -1.3963,
+        1.3963
+      ],
+      "measured_travel_rad": 2.7925,
+      "suggested_rad": [
+        -1.3463,
+        1.3463
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.5963,
+        0.3963
+      ]
+    },
+    {
+      "channel": 9,
+      "joint_name": "左膝",
+      "urdf_joint": "l_knee_l_shin",
+      "policy_index": 6,
+      "policy_joint_name": "l_knee_l_shin",
+      "default_deg": 67,
+      "sign": 1,
+      "sign_verified": true,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 25,
+      "marked_hi_deg": 160,
+      "marked_lo_at": "2026-07-29T17:27:15",
+      "marked_hi_at": "2026-07-29T17:27:02",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": false,
+      "command_reachable_deg": [
+        0,
+        157
+      ],
+      "command_reachable_rad": [
+        -1.1694,
+        1.5708
+      ],
+      "urdf_current": [
+        -0.3,
+        0.9
+      ],
+      "measured_rad": [
+        -0.733,
+        1.6232
+      ],
+      "measured_travel_rad": 2.3562,
+      "suggested_rad": [
+        -0.683,
+        1.5708
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.383,
+        0.6708
+      ]
+    },
+    {
+      "channel": 10,
+      "joint_name": "左踝俯仰",
+      "urdf_joint": "l_shin_l_ankle",
+      "policy_index": 8,
+      "policy_joint_name": "l_shin_l_ankle",
+      "default_deg": 115,
+      "sign": 1,
+      "sign_verified": true,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 45,
+      "marked_hi_deg": 160,
+      "marked_lo_at": "2026-07-29T17:27:44",
+      "marked_hi_at": "2026-07-29T17:27:32",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": false,
+      "command_reachable_deg": [
+        25,
+        180
+      ],
+      "command_reachable_rad": [
+        -1.5708,
+        1.1345
+      ],
+      "urdf_current": [
+        -1.2,
+        0.95
+      ],
+      "measured_rad": [
+        -1.2217,
+        0.7854
+      ],
+      "measured_travel_rad": 2.0071,
+      "suggested_rad": [
+        -1.1717,
+        0.7354
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "channel": 11,
+      "joint_name": "左踝翻滾",
+      "urdf_joint": "l_ankle_l_foot",
+      "policy_index": 10,
+      "policy_joint_name": "l_ankle_l_foot",
+      "default_deg": 95,
+      "sign": 1,
+      "sign_verified": true,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 65,
+      "marked_hi_deg": 180,
+      "marked_lo_at": "2026-07-29T17:28:40",
+      "marked_hi_at": "2026-07-29T17:28:19",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": true,
+      "command_reachable_deg": [
+        5,
+        180
+      ],
+      "command_reachable_rad": [
+        -1.5708,
+        1.4835
+      ],
+      "urdf_current": [
+        -0.4,
+        0.8
+      ],
+      "measured_rad": [
+        -0.5236,
+        1.4835
+      ],
+      "measured_travel_rad": 2.0071,
+      "suggested_rad": [
+        -0.4736,
+        1.4335
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.0736,
+        0.6335
+      ]
+    },
+    {
+      "channel": 12,
+      "joint_name": "右肩伸展 前後擺",
+      "urdf_joint": "torso_r_shoulder",
+      "policy_index": null,
+      "policy_joint_name": null,
+      "default_deg": 84,
+      "sign": 1,
+      "sign_verified": false,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 0,
+      "marked_hi_deg": 180,
+      "marked_lo_at": "2026-07-29T17:28:51",
+      "marked_hi_at": "2026-07-29T17:28:55",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": true,
+      "command_reachable_deg": [
+        0,
+        174
+      ],
+      "command_reachable_rad": [
+        -1.4661,
+        1.5708
+      ],
+      "urdf_current": [
+        -1.57,
+        1.57
+      ],
+      "measured_rad": [
+        -1.4661,
+        1.6755
+      ],
+      "measured_travel_rad": 3.1416,
+      "suggested_rad": [
+        -1.4161,
+        1.5708
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.0,
+        0.0008
+      ]
+    },
+    {
+      "channel": 13,
+      "joint_name": "左肩伸展 前後擺",
+      "urdf_joint": "torso_l_shoulder",
+      "policy_index": null,
+      "policy_joint_name": null,
+      "default_deg": 105,
+      "sign": 1,
+      "sign_verified": false,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 0,
+      "marked_hi_deg": 180,
+      "marked_lo_at": "2026-07-29T17:29:03",
+      "marked_hi_at": "2026-07-29T17:29:00",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": true,
+      "command_reachable_deg": [
+        15,
+        180
+      ],
+      "command_reachable_rad": [
+        -1.5708,
+        1.309
+      ],
+      "urdf_current": [
+        -1.57,
+        1.57
+      ],
+      "measured_rad": [
+        -1.8326,
+        1.309
+      ],
+      "measured_travel_rad": 3.1416,
+      "suggested_rad": [
+        -1.5708,
+        1.259
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.0008,
+        0.0
+      ]
+    },
+    {
+      "channel": 14,
+      "joint_name": "右臂上下平舉",
+      "urdf_joint": "r_shoulder_rs_servo",
+      "policy_index": null,
+      "policy_joint_name": null,
+      "default_deg": 10,
+      "sign": 1,
+      "sign_verified": false,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 0,
+      "marked_hi_deg": 180,
+      "marked_lo_at": "2026-07-29T17:29:17",
+      "marked_hi_at": "2026-07-29T17:29:09",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": true,
+      "command_reachable_deg": [
+        0,
+        100
+      ],
+      "command_reachable_rad": [
+        -0.1745,
+        1.5708
+      ],
+      "urdf_current": [
+        -0.15,
+        1.57
+      ],
+      "measured_rad": [
+        -0.1745,
+        2.9671
+      ],
+      "measured_travel_rad": 3.1416,
+      "suggested_rad": [
+        -0.1245,
+        1.5708
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.0,
+        0.0008
+      ]
+    },
+    {
+      "channel": 15,
+      "joint_name": "左臂上下平舉",
+      "urdf_joint": "l_shoulder_ls_servo",
+      "policy_index": null,
+      "policy_joint_name": null,
+      "default_deg": 165,
+      "sign": 1,
+      "sign_verified": false,
+      "rad_per_deg": 0.017453292519943295,
+      "marked_lo_deg": 170,
+      "marked_hi_deg": 0,
+      "marked_lo_at": "2026-07-29T17:29:27",
+      "marked_hi_at": "2026-07-29T17:29:34",
+      "note": "",
+      "complete": true,
+      "clipped_by_pulse_range": false,
+      "command_reachable_deg": [
+        75,
+        180
+      ],
+      "command_reachable_rad": [
+        -1.5708,
+        0.2618
+      ],
+      "urdf_current": [
+        -1.57,
+        0.15
+      ],
+      "measured_rad": [
+        -2.8798,
+        0.0873
+      ],
+      "measured_travel_rad": 2.9671,
+      "suggested_rad": [
+        -1.5708,
+        0.0373
+      ],
+      "margin_collapsed": false,
+      "urdf_too_tight_rad": [
+        0.0008,
+        0.0
+      ]
+    }
+  ]
+}

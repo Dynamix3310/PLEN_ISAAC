@@ -1,0 +1,737 @@
+{
+  "schema": "plen_pot_calibration_v1",
+  "created": "2026-07-26T06:44:53",
+  "note": "ADC->deg is measured (piecewise); deg->rad uses sign & rad_per_deg which start at the direct-drive default and MUST be confirmed per joint against the URDF. rad(adc) = (interp(adc2deg, rail_correct(adc)) - default_deg) * sign * rad_per_deg",
+  "rail_channel": 12,
+  "rail_correction": false,
+  "rail_ref": null,
+  "wired_order": "CH0-5 right leg, CH6-11 left leg, CH12-15 arms (T7 order, not policy order)",
+  "policy_to_channel": [
+    6,
+    0,
+    7,
+    1,
+    8,
+    2,
+    9,
+    3,
+    10,
+    4,
+    11,
+    5
+  ],
+  "channels": [
+    {
+      "channel": 0,
+      "mux": null,
+      "joint_name": "右髖偏航",
+      "policy_index": 1,
+      "policy_joint_name": "rb_servo_r_hip",
+      "default_deg": 85,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 0,
+      "adc2deg": [],
+      "monotonic": null,
+      "warnings": [
+        "需要至少兩點才能擬合；建議整個行程五點"
+      ],
+      "sysid": null
+    },
+    {
+      "channel": 1,
+      "mux": 5,
+      "joint_name": "右髖翻滾",
+      "policy_index": 3,
+      "policy_joint_name": "r_hip_r_thigh",
+      "default_deg": 60,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 5,
+      "adc2deg": [
+        [
+          3710.0,
+          30
+        ],
+        [
+          4585.0,
+          45
+        ],
+        [
+          5448.0,
+          60
+        ],
+        [
+          6338.0,
+          75
+        ],
+        [
+          7579.0,
+          90
+        ]
+      ],
+      "monotonic": true,
+      "warnings": [],
+      "deg_per_count": 0.015507883173946756,
+      "sysid": {
+        "lo_deg": 30,
+        "hi_deg": 90,
+        "mid_deg": 60,
+        "fast_slew": 600,
+        "rise": {
+          "n": 207,
+          "baseline": 4208.8,
+          "settle": 7457.3,
+          "travel_counts": 3248.5,
+          "latency_ms": 91.0,
+          "slope_counts_per_s": 16427.3,
+          "t10_ms": 5.3,
+          "t90_ms": 163.5,
+          "mean_counts_per_s": 4656.4
+        },
+        "latency_ms": 91.0,
+        "loaded_speed_deg_s": 254.75,
+        "loaded_speed_rad_s": 4.446,
+        "sim_assumed_speed_rad_s": 10.5,
+        "backlash_counts": 202.0,
+        "backlash_deg": 3.133,
+        "backlash_rad": 0.0547,
+        "sim_assumed_backlash_rad": 0.0262
+      }
+    },
+    {
+      "channel": 2,
+      "mux": 6,
+      "joint_name": "右髖俯仰",
+      "policy_index": 5,
+      "policy_joint_name": "r_thigh_r_knee",
+      "default_deg": 95,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 5,
+      "adc2deg": [
+        [
+          5927.0,
+          65
+        ],
+        [
+          6704.0,
+          80
+        ],
+        [
+          7625.0,
+          95
+        ],
+        [
+          8524.0,
+          110
+        ],
+        [
+          9350.0,
+          125
+        ]
+      ],
+      "monotonic": true,
+      "warnings": [],
+      "deg_per_count": 0.017528483786152498,
+      "sysid": {
+        "lo_deg": 65,
+        "hi_deg": 125,
+        "mid_deg": 95,
+        "fast_slew": 600,
+        "rise": {
+          "n": 207,
+          "baseline": 6267.0,
+          "settle": 9424.1,
+          "travel_counts": 3157.1,
+          "latency_ms": 66.6,
+          "slope_counts_per_s": 23002.6,
+          "t10_ms": 20.2,
+          "t90_ms": 130.0,
+          "mean_counts_per_s": 4520.2
+        },
+        "latency_ms": 66.6,
+        "loaded_speed_deg_s": 403.2,
+        "loaded_speed_rad_s": 7.037,
+        "sim_assumed_speed_rad_s": 10.5,
+        "backlash_counts": 153.0,
+        "backlash_deg": 2.682,
+        "backlash_rad": 0.0468,
+        "sim_assumed_backlash_rad": 0.0262
+      }
+    },
+    {
+      "channel": 3,
+      "mux": 10,
+      "joint_name": "右膝",
+      "policy_index": 7,
+      "policy_joint_name": "r_knee_r_shin",
+      "default_deg": 125,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 5,
+      "adc2deg": [
+        [
+          7842.0,
+          95
+        ],
+        [
+          8771.0,
+          110
+        ],
+        [
+          9733.0,
+          125
+        ],
+        [
+          10712.0,
+          140
+        ],
+        [
+          11702.0,
+          155
+        ]
+      ],
+      "monotonic": true,
+      "warnings": [],
+      "deg_per_count": 0.015544041450777202,
+      "sysid": {
+        "lo_deg": 95,
+        "hi_deg": 155,
+        "mid_deg": 125,
+        "fast_slew": 600,
+        "rise": {
+          "n": 208,
+          "baseline": 8245.1,
+          "settle": 11680.4,
+          "travel_counts": 3435.3,
+          "latency_ms": 73.7,
+          "slope_counts_per_s": 22307.1,
+          "t10_ms": 12.4,
+          "t90_ms": 135.6,
+          "mean_counts_per_s": 4923.8
+        },
+        "latency_ms": 73.7,
+        "loaded_speed_deg_s": 346.74,
+        "loaded_speed_rad_s": 6.052,
+        "sim_assumed_speed_rad_s": 10.5,
+        "backlash_counts": 143.0,
+        "backlash_deg": 2.223,
+        "backlash_rad": 0.0388,
+        "sim_assumed_backlash_rad": 0.0262
+      }
+    },
+    {
+      "channel": 4,
+      "mux": 8,
+      "joint_name": "右踝俯仰",
+      "policy_index": 9,
+      "policy_joint_name": "r_shin_r_ankle",
+      "default_deg": 135,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 5,
+      "adc2deg": [
+        [
+          7658.0,
+          105
+        ],
+        [
+          6640.0,
+          120
+        ],
+        [
+          5569.0,
+          135
+        ],
+        [
+          4548.0,
+          150
+        ],
+        [
+          3539.0,
+          165
+        ]
+      ],
+      "monotonic": true,
+      "warnings": [],
+      "deg_per_count": -0.014566642388929352,
+      "sysid": {
+        "lo_deg": 105,
+        "hi_deg": 165,
+        "mid_deg": 135,
+        "fast_slew": 600,
+        "rise": {
+          "n": 208,
+          "baseline": 7368.5,
+          "settle": 3577.8,
+          "travel_counts": -3790.7,
+          "latency_ms": 63.8,
+          "slope_counts_per_s": -22232.8,
+          "t10_ms": 60.5,
+          "t90_ms": 196.9,
+          "mean_counts_per_s": -5429.7
+        },
+        "latency_ms": 63.8,
+        "loaded_speed_deg_s": 323.86,
+        "loaded_speed_rad_s": 5.652,
+        "sim_assumed_speed_rad_s": 10.5,
+        "backlash_counts": 270.0,
+        "backlash_deg": 3.933,
+        "backlash_rad": 0.0686,
+        "sim_assumed_backlash_rad": 0.0262
+      }
+    },
+    {
+      "channel": 5,
+      "mux": 9,
+      "joint_name": "右踝翻滾",
+      "policy_index": 11,
+      "policy_joint_name": "r_ankle_r_foot",
+      "default_deg": 107,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 5,
+      "adc2deg": [
+        [
+          6503.0,
+          77
+        ],
+        [
+          7453.0,
+          92
+        ],
+        [
+          8460.0,
+          107
+        ],
+        [
+          9405.0,
+          122
+        ],
+        [
+          10389.0,
+          137
+        ]
+      ],
+      "monotonic": true,
+      "warnings": [],
+      "deg_per_count": 0.01544004117344313,
+      "sysid": {
+        "lo_deg": 77,
+        "hi_deg": 137,
+        "mid_deg": 107,
+        "fast_slew": 600,
+        "rise": {
+          "n": 207,
+          "baseline": 6747.5,
+          "settle": 10433.6,
+          "travel_counts": 3686.1,
+          "latency_ms": 63.4,
+          "slope_counts_per_s": 33895.2,
+          "t10_ms": 49.8,
+          "t90_ms": 136.8,
+          "mean_counts_per_s": 5278.3
+        },
+        "latency_ms": 63.4,
+        "loaded_speed_deg_s": 523.34,
+        "loaded_speed_rad_s": 9.134,
+        "sim_assumed_speed_rad_s": 10.5,
+        "backlash_counts": 114.0,
+        "backlash_deg": 1.76,
+        "backlash_rad": 0.0307,
+        "sim_assumed_backlash_rad": 0.0262
+      }
+    },
+    {
+      "channel": 6,
+      "mux": null,
+      "joint_name": "左髖偏航",
+      "policy_index": 0,
+      "policy_joint_name": "lb_servo_l_hip",
+      "default_deg": 110,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 0,
+      "adc2deg": [],
+      "monotonic": null,
+      "warnings": [
+        "需要至少兩點才能擬合；建議整個行程五點"
+      ],
+      "sysid": null
+    },
+    {
+      "channel": 7,
+      "mux": 0,
+      "joint_name": "左髖翻滾",
+      "policy_index": 2,
+      "policy_joint_name": "l_hip_l_thigh",
+      "default_deg": 75,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 5,
+      "adc2deg": [
+        [
+          4705.0,
+          45
+        ],
+        [
+          5438.0,
+          60
+        ],
+        [
+          6350.0,
+          75
+        ],
+        [
+          7418.0,
+          90
+        ],
+        [
+          8288.0,
+          105
+        ]
+      ],
+      "monotonic": true,
+      "warnings": [],
+      "deg_per_count": 0.01674574379012001,
+      "sysid": {
+        "lo_deg": 45,
+        "hi_deg": 105,
+        "mid_deg": 75,
+        "fast_slew": 600,
+        "rise": {
+          "n": 207,
+          "baseline": 5447.9,
+          "settle": 8230.3,
+          "travel_counts": 2782.4,
+          "latency_ms": 84.7,
+          "slope_counts_per_s": 16042.9,
+          "t10_ms": 1.25,
+          "t90_ms": 140.0,
+          "mean_counts_per_s": 3983.1
+        },
+        "latency_ms": 84.7,
+        "loaded_speed_deg_s": 268.65,
+        "loaded_speed_rad_s": 4.689,
+        "sim_assumed_speed_rad_s": 10.5,
+        "backlash_counts": 110.0,
+        "backlash_deg": 1.842,
+        "backlash_rad": 0.0321,
+        "sim_assumed_backlash_rad": 0.0262
+      }
+    },
+    {
+      "channel": 8,
+      "mux": 1,
+      "joint_name": "左髖俯仰",
+      "policy_index": 4,
+      "policy_joint_name": "l_thigh_l_knee",
+      "default_deg": 100,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 5,
+      "adc2deg": [
+        [
+          6295.0,
+          70
+        ],
+        [
+          7001.0,
+          85
+        ],
+        [
+          7966.0,
+          100
+        ],
+        [
+          8941.0,
+          115
+        ],
+        [
+          10364.0,
+          130
+        ]
+      ],
+      "monotonic": true,
+      "warnings": [],
+      "deg_per_count": 0.014745637748832637,
+      "sysid": {
+        "lo_deg": 70,
+        "hi_deg": 130,
+        "mid_deg": 100,
+        "fast_slew": 600,
+        "rise": {
+          "n": 208,
+          "baseline": 6635.4,
+          "settle": 9936.5,
+          "travel_counts": 3301.1,
+          "latency_ms": 56.66,
+          "slope_counts_per_s": 20098.0,
+          "t10_ms": 5.3,
+          "t90_ms": 136.7,
+          "mean_counts_per_s": 4726.3
+        },
+        "latency_ms": 56.66,
+        "loaded_speed_deg_s": 296.36,
+        "loaded_speed_rad_s": 5.172,
+        "sim_assumed_speed_rad_s": 10.5,
+        "backlash_counts": 190.0,
+        "backlash_deg": 2.802,
+        "backlash_rad": 0.0489,
+        "sim_assumed_backlash_rad": 0.0262
+      }
+    },
+    {
+      "channel": 9,
+      "mux": 2,
+      "joint_name": "左膝",
+      "policy_index": 6,
+      "policy_joint_name": "l_knee_l_shin",
+      "default_deg": 67,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 5,
+      "adc2deg": [
+        [
+          3983.0,
+          37
+        ],
+        [
+          4872.0,
+          52
+        ],
+        [
+          5872.0,
+          67
+        ],
+        [
+          6955.0,
+          82
+        ],
+        [
+          7750.0,
+          97
+        ]
+      ],
+      "monotonic": true,
+      "warnings": [],
+      "deg_per_count": 0.015927794000530928,
+      "sysid": {
+        "lo_deg": 37,
+        "hi_deg": 97,
+        "mid_deg": 67,
+        "fast_slew": 600,
+        "rise": {
+          "n": 208,
+          "baseline": 4244.4,
+          "settle": 7944.5,
+          "travel_counts": 3700.1,
+          "latency_ms": 41.7,
+          "slope_counts_per_s": 21559.2,
+          "t10_ms": 5.4,
+          "t90_ms": 142.7,
+          "mean_counts_per_s": 5298.4
+        },
+        "latency_ms": 41.7,
+        "loaded_speed_deg_s": 343.39,
+        "loaded_speed_rad_s": 5.993,
+        "sim_assumed_speed_rad_s": 10.5,
+        "backlash_counts": 124.0,
+        "backlash_deg": 1.975,
+        "backlash_rad": 0.0345,
+        "sim_assumed_backlash_rad": 0.0262
+      }
+    },
+    {
+      "channel": 10,
+      "mux": 3,
+      "joint_name": "左踝俯仰",
+      "policy_index": 8,
+      "policy_joint_name": "l_shin_l_ankle",
+      "default_deg": 115,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 5,
+      "adc2deg": [
+        [
+          7116.0,
+          85
+        ],
+        [
+          8142.0,
+          100
+        ],
+        [
+          9102.0,
+          115
+        ],
+        [
+          10297.0,
+          130
+        ],
+        [
+          11033.0,
+          145
+        ]
+      ],
+      "monotonic": true,
+      "warnings": [],
+      "deg_per_count": 0.015317845289762573,
+      "sysid": {
+        "lo_deg": 85,
+        "hi_deg": 145,
+        "mid_deg": 115,
+        "fast_slew": 600,
+        "rise": {
+          "n": 207,
+          "baseline": 7661.8,
+          "settle": 10983.4,
+          "travel_counts": 3321.6,
+          "latency_ms": 96.3,
+          "slope_counts_per_s": 25723.9,
+          "t10_ms": 16.8,
+          "t90_ms": 120.1,
+          "mean_counts_per_s": 4761.1
+        },
+        "latency_ms": 96.3,
+        "loaded_speed_deg_s": 394.03,
+        "loaded_speed_rad_s": 6.877,
+        "sim_assumed_speed_rad_s": 10.5,
+        "backlash_counts": 139.0,
+        "backlash_deg": 2.129,
+        "backlash_rad": 0.0372,
+        "sim_assumed_backlash_rad": 0.0262
+      }
+    },
+    {
+      "channel": 11,
+      "mux": 4,
+      "joint_name": "左踝翻滾",
+      "policy_index": 10,
+      "policy_joint_name": "l_ankle_l_foot",
+      "default_deg": 95,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 5,
+      "adc2deg": [
+        [
+          10340.0,
+          65
+        ],
+        [
+          9423.0,
+          80
+        ],
+        [
+          8429.0,
+          95
+        ],
+        [
+          7439.0,
+          110
+        ],
+        [
+          6387.0,
+          125
+        ]
+      ],
+      "monotonic": true,
+      "warnings": [],
+      "deg_per_count": -0.015178345560333924,
+      "sysid": {
+        "lo_deg": 65,
+        "hi_deg": 125,
+        "mid_deg": 95,
+        "fast_slew": 600,
+        "rise": {
+          "n": 208,
+          "baseline": 10168.8,
+          "settle": 6383.2,
+          "travel_counts": -3785.6,
+          "latency_ms": 40.5,
+          "slope_counts_per_s": -28651.7,
+          "t10_ms": 69.1,
+          "t90_ms": 174.8,
+          "mean_counts_per_s": -5414.3
+        },
+        "latency_ms": 40.5,
+        "loaded_speed_deg_s": 434.89,
+        "loaded_speed_rad_s": 7.59,
+        "sim_assumed_speed_rad_s": 10.5,
+        "backlash_counts": 98.0,
+        "backlash_deg": 1.487,
+        "backlash_rad": 0.026,
+        "sim_assumed_backlash_rad": 0.0262
+      }
+    },
+    {
+      "channel": 12,
+      "mux": null,
+      "joint_name": "右肩伸展",
+      "policy_index": null,
+      "policy_joint_name": null,
+      "default_deg": 84,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 0,
+      "adc2deg": [],
+      "monotonic": null,
+      "warnings": [
+        "需要至少兩點才能擬合；建議整個行程五點"
+      ],
+      "sysid": null
+    },
+    {
+      "channel": 13,
+      "mux": null,
+      "joint_name": "左肩伸展",
+      "policy_index": null,
+      "policy_joint_name": null,
+      "default_deg": 105,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 0,
+      "adc2deg": [],
+      "monotonic": null,
+      "warnings": [
+        "需要至少兩點才能擬合；建議整個行程五點"
+      ],
+      "sysid": null
+    },
+    {
+      "channel": 14,
+      "mux": null,
+      "joint_name": "右臂平舉",
+      "policy_index": null,
+      "policy_joint_name": null,
+      "default_deg": 10,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 0,
+      "adc2deg": [],
+      "monotonic": null,
+      "warnings": [
+        "需要至少兩點才能擬合；建議整個行程五點"
+      ],
+      "sysid": null
+    },
+    {
+      "channel": 15,
+      "mux": null,
+      "joint_name": "左臂平舉",
+      "policy_index": null,
+      "policy_joint_name": null,
+      "default_deg": 165,
+      "sign": 1,
+      "rad_per_deg": 0.017453292519943295,
+      "n_points": 0,
+      "adc2deg": [],
+      "monotonic": null,
+      "warnings": [
+        "需要至少兩點才能擬合；建議整個行程五點"
+      ],
+      "sysid": null
+    }
+  ]
+}

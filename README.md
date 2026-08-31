@@ -1,135 +1,250 @@
-# Template for Isaac Lab Projects
+# PLEN-ISAAC — bipedal walking on $2 servos
 
-## Overview
+**Sim-to-real deep reinforcement learning for a 3D-printed humanoid built from twelve MG90S hobby
+servos.** The premise: most legged-locomotion research runs on actuators that cost more per joint
+than this entire robot. If software can compensate for cheap hardware, humanoid research stops
+being gated on a five-figure budget.
 
-This project/repository serves as a template for building projects or extensions based on Isaac Lab.
-It allows you to develop in an isolated environment, outside of the core Isaac Lab repository.
+<p align="center">
+  <img src="docs/media/plen_walking_sim.gif" width="620" alt="PLEN walking in NVIDIA Isaac Lab">
+  <br>
+  <em>Champion policy in Isaac Lab — teacher–student distillation, proprioception only.</em>
+</p>
 
-**Key Features:**
+Undergraduate research project funded by Taiwan's **National Science and Technology Council (NSTC)**.
+Advisor: Prof. Chia-Feng Juang, Intelligent Information Laboratory, Department of Electrical
+Engineering, National Chung Hsing University.
 
-- `Isolation` Work outside the core Isaac Lab repository, ensuring that your development efforts remain self-contained.
-- `Flexibility` This template is set up to allow your code to be run as an extension in Omniverse.
+---
 
-**Keywords:** extension, template, isaaclab
+## Status — read this before anything else
 
-## Installation
+This repository is an **honest work log, not a highlight reel.** Negative results are kept, dated,
+and left in place.
 
-- Install Isaac Lab by following the [installation guide](https://isaac-sim.github.io/IsaacLab/main/source/setup/installation/index.html).
-  We recommend using the conda or uv installation as it simplifies calling Python scripts from the terminal.
+| | state |
+|---|---|
+| Policy walks in simulation | ✅ Teacher, distilled student, and PPO-fine-tuned student all confirmed |
+| Policy runs on the robot's own compute | ✅ ONNX on an Arduino UNO Q — **p95 1.909 ms**, 0 / 30 000 control-loop overruns in a 5-minute soak |
+| Robot walks **suspended** | ✅ 2026-07-27 — **1.57 s gait cycle measured against the sim's 1.58 s**, zero watchdog trips across 22 509 control steps; a 3-minute soak ran 17 867 steps clean |
+| Robot stands unaided **on the ground** | ❌ **Not yet.** The machine has never balanced on the floor without hands on it |
+| Gait matches the simulation | ❌ Commands agree; the **response is inverted** — mean `pos/cmd` is 0.77 in sim and **1.19 on the robot**. Real joints overshoot, and nothing in the current sim chain can produce overshoot |
 
-- Clone or copy this project/repository separately from the Isaac Lab installation (i.e. outside the `IsaacLab` directory):
+**The gap between rows 3 and 5 is what this project is actually about**, and most of the measurement
+work below exists because of it.
 
-- Using a python interpreter that has Isaac Lab installed, install the library in editable mode using:
+---
 
-    ```bash
-    # use 'PATH_TO_isaaclab.sh|bat -p' instead of 'python' if Isaac Lab is not installed in Python venv or conda
-    python -m pip install -e source/PLEN_ISSAC
+## Why cheap servos are hard
 
-- Verify that the extension is correctly installed by:
+An MG90S costs about USD $2. Its datasheet promises 10.47 rad/s. Here is what ten of them actually
+do, measured on a bench rig, per joint:
 
-    - Listing the available tasks:
+| | datasheet / naive sim | measured (10 leg servos) |
+|---|---|---|
+| Loaded speed | 10.47 rad/s (no load) | **4.45 – 9.13** rad/s (median 6.0) |
+| Backlash deadband | 0.0262 rad (assumed) | **0.026 – 0.069** rad (median 0.038) |
+| Dead time | modelled separately | **40.5 – 96.3 ms** |
+| t90 | — | **120 – 197 ms** |
 
-        Note: It the task name changes, it may be necessary to update the search pattern `"Template-"`
-        (in the `scripts/list_envs.py` file) so that it can be listed.
+**The finding that matters is not the spread — it is that the spread is *fixed*.** Dead time varies
+2.4×, speed 2.1×, backlash 2.6× across joints, and the slow joint is *always* the slow joint. It is
+a per-unit manufacturing signature, not noise.
 
-        ```bash
-        # use 'FULL_PATH_TO_isaaclab.sh|bat -p' instead of 'python' if Isaac Lab is not installed in Python venv or conda
-        python scripts/list_envs.py
-        ```
+Standard domain randomization samples once per episode, so every joint inside a sampled world still
+shares one value. **That is a structural mismatch, not a constant waiting to be retuned.**
 
-    - Running a task:
+Two further measured defects, both invisible in simulation:
 
-        ```bash
-        # use 'FULL_PATH_TO_isaaclab.sh|bat -p' instead of 'python' if Isaac Lab is not installed in Python venv or conda
-        python scripts/<RL_LIBRARY>/train.py --task=<TASK_NAME>
-        ```
+- **Steady-state error is a torque shortfall, not deadband.** Three competing hypotheses were tested
+  against 342 recorded trajectories; two were falsified. Error grows with *both* load and amplitude
+  (1.68× and 1.95× worse weight-bearing than suspended, on two independent joints) — the signature
+  of insufficient torque. A leg joint stalls when the supported centre of mass is **43–51 mm** from
+  its axis, on a **133 mm** leg.
+- **Scanning the potentiometer wipers disturbs the servos' own feedback.** The ten servos whose
+  wipers are tapped for joint feedback tremble; the four arm servos and two hip yaws — same board,
+  same rail, no tap — do not. A 10 kΩ series resistor on five channels changed nothing, as expected:
+  it cannot stop the ADC's charge injection, only slow the recovery.
 
-    - Running a task with dummy agents:
+---
 
-        These include dummy agents that output zero or random agents. They are useful to ensure that the environments are configured correctly.
+## Method
 
-        - Zero-action agent
+Three-stage privileged (teacher–student) learning, following Lee et al., Kumar et al. and
+Hwangbo et al., with the architecture adapted from Katayama et al. (arXiv:2504.00614).
 
-            ```bash
-            # use 'FULL_PATH_TO_isaaclab.sh|bat -p' instead of 'python' if Isaac Lab is not installed in Python venv or conda
-            python scripts/zero_agent.py --task=<TASK_NAME>
-            ```
-        - Random-action agent
+```
+Stage 1 ─ PPO teacher            privileged: terrain, friction, contact state, external force
+   │                             + RND intrinsic reward, to escape the stand-still local optimum
+   ▼
+Stage 2 ─ TCN belief encoder     student sees proprioception only; a temporal convolutional
+   │                             network over 50 frames (0.5 s @ 100 Hz) reconstructs the
+   │                             privileged state it cannot observe
+   ▼
+Stage 3 ─ asymmetric fine-tune   critic keeps the privileged observations, actor does not
+```
 
-            ```bash
-            # use 'FULL_PATH_TO_isaaclab.sh|bat -p' instead of 'python' if Isaac Lab is not installed in Python venv or conda
-            python scripts/random_agent.py --task=<TASK_NAME>
-            ```
+| | dim | contents |
+|---|---|---|
+| Actor (`policy`) | **62** | proprioception + gait-clock sin/cos |
+| Critic (`state`) | **114** | 62 proprioceptive + 52 privileged |
+| Student history | 50 × 62 | 0.5 s window consumed by the TCN |
+| Actions | **12** | leg joint position targets |
 
-### Set up IDE (Optional)
+**Simulation** — NVIDIA Isaac Lab; physics at 1 kHz, decimation 10 → **100 Hz control**;
+**4 096 parallel environments** on one GPU.
 
-To setup the IDE, please follow these instructions:
+**Domain randomization** — friction, restitution, gravity perturbation, external push, body mass,
+centre of mass, actuator gain, IMU noise, system latency.
 
-- Run VSCode Tasks, by pressing `Ctrl+Shift+P`, selecting `Tasks: Run Task` and running the `setup_python_env` in the drop down menu.
-  When running this task, you will be prompted to add the absolute path to your Isaac Sim installation.
+**Sensing** — three MPU-6050 IMUs (both feet + torso) synchronized over I²C at 100 Hz. Rigid printed
+feet cannot carry force-torque sensors, so the TCN infers terrain from foot vibration instead. Joint
+feedback comes from potentiometer taps on 10 of the 12 leg channels.
 
-If everything executes correctly, it should create a file .python.env in the `.vscode` directory.
-The file contains the python paths to all the extensions provided by Isaac Sim and Omniverse.
-This helps in indexing all the python modules for intelligent suggestions while writing code.
+> **Joint feedback is load-bearing, and this was measured rather than assumed.** Feeding the policy
+> its own commands instead of measured joint state makes the robot **walk backwards and fall ~150×
+> more often.** The potentiometer teardown could not be skipped.
 
-### Setup as Omniverse Extension (Optional)
+---
 
-We provide an example UI extension that will load upon enabling your extension defined in `source/PLEN_ISSAC/PLEN_ISSAC/ui_extension_example.py`.
+## Deployment
 
-To enable your extension, follow these steps:
+Policy exported to ONNX and quantized, with numerical parity checked against **real captured
+observations** rather than synthetic input.
 
-1. **Add the search path of this project/repository** to the extension manager:
-    - Navigate to the extension manager using `Window` -> `Extensions`.
-    - Click on the **Hamburger Icon**, then go to `Settings`.
-    - In the `Extension Search Paths`, enter the absolute path to the `source` directory of this project/repository.
-    - If not already present, in the `Extension Search Paths`, enter the path that leads to Isaac Lab's extension directory directory (`IsaacLab/source`)
-    - Click on the **Hamburger Icon**, then click `Refresh`.
+| variant | size | max joint-target error | note |
+|---|---|---|---|
+| `policy_fp32.onnx` | 624 KB | 0 (reference) | **ship this on cores without `asimdhp`** |
+| `policy_fp16.onnx` | 323 KB | **0.0134°** | an order of magnitude under the servo's own 1.5° backlash |
+| `policy_int8_dynamic.onnx` | 203 KB | 0.550° | calibration-free fallback |
+| `policy_int8_static.onnx` | 203 KB | 1.45° | fastest measured, and the **only** variant that changed the gait |
 
-2. **Search and enable your extension**:
-    - Find your extension under the `Third Party` category.
-    - Toggle it to enable your extension.
+Closed-loop check at 64 environments: every variant matched the Torch checkpoint with **0.0 % falls.**
 
-## Code formatting
+**On the real board — Arduino UNO Q (QRB2210 Linux side + STM32U585 real-time side):**
 
-We have a pre-commit template to automatically format your code.
-To install pre-commit:
+| test | result |
+|---|---|
+| `policy_fp32.onnx` inference | **p95 1.909 ms** |
+| 5-minute soak | **0 / 30 000 overruns**, loop p95 2.976 ms, 48 °C plateau, no heatsink |
+| UART bridge @ 1 Mbaud | one-way push **0.219 ms**, 2000 / 2000 delivered |
+| Control loop | pipelined, not request/response — 2.7 ms per cycle instead of 8.5 |
+
+**fp16 is *slower* than fp32 on this board.** The QRB2210's Kryo-V2 cores lack `asimdhp`, so
+half-precision falls back to widening paths. Advice that holds for a Pi 5 inverts here — which is
+why the board was measured instead of assumed.
+
+**The largest hardware win was one line of configuration.** Raising the I²C clock from 100 kHz to
+400 kHz took the MCU tick from **10.2 ms to 6.5 ms** and killed overruns outright (45.4/s → 0).
+Writing all twelve channels then cost +138 µs and 100 Hz PWM another +116 µs — both affordable only
+*because* of the bus change.
+
+---
+
+## What the simulator was getting wrong
+
+| | sim assumed | measured on hardware |
+|---|---|---|
+| Transport latency | 0–10 ms, uniform | **26–42 ms**, tail to **74–111 ms** |
+| Full control loop | 34 ms (summed at full width) | **22.4 ms** — tick, command period and PWM frame are each *half*-period phasing terms |
+| PWM update | 50 Hz zero-order hold | 100 Hz |
+| Command quantization | 0.01 rad | 0.0043 rad (PCA9685 LSB) |
+| Torso IMU mount | ideally aligned | **11.17° off**, measured, now corrected in software |
+
+Retraining against the *measured* latency produced the current Track 2 champion: acceptance-band
+survival **64.9 % → 88.0 %**, arm asymmetry 10× better with no arm reward term at all. Survival is
+monotone in latency — 64.9 % at 34 ms, 88.0 % at 22.4 ms, 95.2 % at 8.5 ms. **There is no knee.
+Every millisecond counts, and the last ones count most.**
+
+---
+
+## Negative results (kept on purpose)
+
+- **More training made the numbers better and the gait worse.** `model_3999` beat `model_1800` on
+  every scalar — mean reward −27 → 68, episode length 18.6 → 735 — and lost the side-by-side visual
+  comparison. `model_1800` remains the champion. *Watch the robot, not the curves.*
+- **A centre-of-mass randomization ramp** peaked at iteration 2700, then declined for 1000 more.
+  Reverted.
+- **Rejected actuator-model levers**, each tested, each a dead end: global acceleration bound, joint
+  friction, torque scaling, a second-order servo loop (9 of 10 joints improved 0 %; fits came back
+  overdamped, ζ 2.45–3.00), deadband ×1.5/×2.0, gear lash ×1.5.
+- **The arm asymmetry is latency-driven. The torso roll is not.** Retraining fixed the arms 10× and
+  moved the roll by 0.01°. They were one problem in the plan and are two in reality.
+- **Four "model errors" that turned out to be measurement errors:** medians pooled over different
+  amplitude sets; a median-across-amplitudes applied as a hard slew cap; a feedback lag that
+  double-counted the loop's own phase; a ±20 % tolerance band narrower than the reference's own
+  repeat scatter. → *Before treating a residual as a model error, check that the two numbers being
+  compared are the same measurement.*
+
+The actuator model now carries **zero fitted parameters** — every value is measured. It still fails
+11 of 25 gate criteria (speed 4/24, median absolute deviation 13.6 %; t90 6/25, 10.3 %), all at
+15–30° amplitude. The bench's own repeat scatter at 15° is 25.9 %. **Fitting below that is fitting
+noise**, which this project has done twice and does not intend to do again.
+
+---
+
+## Repository layout
+
+```
+source/PLEN_ISSAC/          Isaac Lab extension — env, rewards, actuator proxy, TCN student
+scripts/rsl_rl/             train / play / distill, ONNX quantization, and the probe suite
+scripts/tools/              URDF conversion, robot inspection, stand check
+deploy/plen_champion/       four ONNX variants + on-robot reference controller
+deploy/HARDWARE_UNOQ.md     Arduino UNO Q bring-up (written as a diff against the ESP32 plan)
+deploy/unoq_bringup/        the five bring-up tests and their measured results
+PLAN.md                     11-phase roadmap
+HANDOFF.md                  full session-by-session state
+TRACK2_SIM2REAL.md          every measured sim/real gap, with evidence strength per row
+TRACK2_LOG.md               dated experiment log — hypotheses, refutations, derivations
+```
+
+Two long-lived worktrees: **track 1** (12-DOF, deployment, hardware) and **track 2** (18-DOF,
+terrain, high-fidelity MG90S). GPU work is serialized between them.
+
+---
+
+## Reproducing
+
+Requires [Isaac Lab](https://isaac-sim.github.io/IsaacLab/main/source/setup/installation/index.html).
 
 ```bash
-pip install pre-commit
+python -m pip install -e source/PLEN_ISSAC
+python scripts/list_envs.py                              # available tasks
+python scripts/rsl_rl/train.py --task=<TASK> --headless  # train
+python scripts/rsl_rl/play.py  --task=<TASK>             # watch a checkpoint
+python scripts/rsl_rl/play.py  --task=<TASK> --policy_onnx deploy/plen_champion/policy_fp32.onnx
+python scripts/rsl_rl/quantize_policy.py                 # quantize + parity + benchmark
 ```
 
-Then you can run pre-commit with:
+Deployment details, joint mapping, calibration order and packet semantics are in
+`deploy/plen_champion/README.md` and `deploy/HARDWARE_ESP32.md`.
 
-```bash
-pre-commit run --all-files
-```
+---
 
-## Troubleshooting
+## Hardware
 
-### Pylance Missing Indexing of Extensions
+| | |
+|---|---|
+| Platform | PLEN2 derivative, re-modelled for MG90S mounts |
+| Structure | 3D-printed PETG, ~0.36 kg |
+| Actuation | 12 × MG90S (legs), driven through a PCA9685 |
+| Sensing | 3 × MPU-6050 (both feet + torso) @ 100 Hz I²C; potentiometer taps on 10 leg joints |
+| Compute | Arduino UNO Q (QRB2210 + STM32U585); Raspberry Pi 4B/5 + ESP32 also supported |
 
-In some VsCode versions, the indexing of part of the extensions is missing.
-In this case, add the path to your extension in `.vscode/settings.json` under the key `"python.analysis.extraPaths"`.
+---
 
-```json
-{
-    "python.analysis.extraPaths": [
-        "<path-to-ext-repo>/source/PLEN_ISSAC"
-    ]
-}
-```
+## References
 
-### Pylance Crash
+Katayama et al., arXiv:2504.00614 · Lee et al. (2020) · Kumar et al. (2021) · Hwangbo et al. (2019)
+· Burda et al. (RND, 2018) · Bai et al. (TCN, 2018) · Gu et al. (Humanoid-Gym) · Radosavovic et al.
+· Haarnoja et al. (2024)
 
-If you encounter a crash in `pylance`, it is probable that too many files are indexed and you run out of memory.
-A possible solution is to exclude some of omniverse packages that are not used in your project.
-To do so, modify `.vscode/settings.json` and comment out packages under the key `"python.analysis.extraPaths"`
-Some examples of packages that can likely be excluded are:
+Built on the [Isaac Lab project template](https://github.com/isaac-sim/IsaacLabExtensionTemplate)
+and the open-source [PLEN2](https://plen.jp/) platform.
 
-```json
-"<path-to-isaac-sim>/extscache/omni.anim.*"         // Animation packages
-"<path-to-isaac-sim>/extscache/omni.kit.*"          // Kit UI tools
-"<path-to-isaac-sim>/extscache/omni.graph.*"        // Graph UI tools
-"<path-to-isaac-sim>/extscache/omni.services.*"     // Services tools
-...
-```
+---
+
+## Author
+
+**Yun-Wei (Aaron) Tsai** — National Chung Hsing University
+[github.com/Dynamix3310](https://github.com/Dynamix3310) · fatibrother@gmail.com

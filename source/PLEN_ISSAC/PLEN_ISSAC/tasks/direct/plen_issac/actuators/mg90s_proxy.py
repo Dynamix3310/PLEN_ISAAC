@@ -52,10 +52,34 @@ import torch
 
 @dataclass
 class Mg90sProxyCfg:
-    """Placeholder constants pending Phase 5b's real system ID.
+    """Constants for the MG90S proxy. Phase 5b's bench system ID has now happened (2026-07-26).
 
     ``deadband_rad``: ~2-5 deg is a typical cheap-plastic-gear backlash figure; 3 deg used here.
     ``max_speed_rad_s``: MG90S datasheet no-load speed, ~0.1s/60deg = 600 deg/s = ~10.47 rad/s.
+
+    BENCH MEASUREMENT (T9 system identification, potentiometers on ten leg servos, exported in
+    ~/plen_pot_calibration.json):
+
+        backlash      0.026-0.069 rad, median 0.038   -- 1.5x the 0.0262 the env config passes in
+        loaded speed  4.4-9.1 rad/s, median 6.0        -- the datasheet's 10.47 is a NO-LOAD figure;
+                                                          under the robot's own weight the servos
+                                                          run at roughly 60 % of it
+        latency       40-96 ms, median 65              -- command to first motion, i.e. the servo's
+                                                          own dead time, NOT transport delay
+
+    (Final numbers, 2026-07-26. Earlier runs reported speeds scattered from 0.7 to 12 rad/s on the
+    same joints; that was an estimator fault, not the servos: the slope was fitted across every
+    sample inside the 10-90 % band, and arrival ringing re-enters that band and stretches the time
+    span. Measuring the first 10 % and 90 % crossings instead brought the spread to under 2x. One
+    trace had reported a slope below its own mean speed, which is impossible for a monotone rise
+    and is what gave the bug away.)
+
+    The values here are NOT changed to the measured ones, deliberately. `scripts/rsl_rl/
+    backlash_sweep.py` swept the champion from 0.0262 to 0.073 rad (2.8x the assumption) and found
+    speed flat inside a +-10% noise band with fall rate <=0.2% -- the policy simply does not care
+    about this parameter at these magnitudes. Changing the constant would invalidate the champion's
+    training distribution for no measured benefit. Track 2's MG90S-fidelity line is where the
+    measured numbers belong, and it should start from them rather than from these.
     """
 
     deadband_rad: float = 0.0524  # ~3 deg

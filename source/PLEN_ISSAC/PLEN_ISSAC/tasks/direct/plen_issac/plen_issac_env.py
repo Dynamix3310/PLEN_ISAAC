@@ -385,10 +385,19 @@ class PlenIssacEnv(DirectRLEnv):
         self._delay_buffer = torch.cat(
             (self._delay_buffer[:, 1:, :], self._target_joint_pos.unsqueeze(1)), dim=1
         )
-        max_delay = self.cfg.system_delay_max_steps
-        delayed_idx = max_delay - self._delay_steps
+        # Index off the BUFFER's own length, not cfg.system_delay_max_steps. The buffer is allocated
+        # once in __init__ from the cfg value; anything that later changes that cfg field (the delay
+        # and backlash sweeps pin it per row to keep resets from re-randomizing) would otherwise
+        # shift this index without moving the data, and delayed_idx = max - delay_steps silently
+        # becomes "read the oldest entry" for every env. That is not a small error: it made
+        # delay_sweep.py apply the SAME latency (the allocated buffer depth) on every row, which is
+        # why its 2026-07-21 table looked implausibly flat across 0-30 ms. Training was never
+        # affected -- cfg is constant there -- but every runtime sweep before this fix was.
+        max_delay = self._delay_buffer.shape[1] - 1
+        # clamp: a delay pinned deeper than the allocated buffer would index negatively and wrap to
+        # the newest sample -- i.e. report "no delay" for the largest delay asked for.
+        delayed_idx = (max_delay - self._delay_steps).clamp_(min=0)
         delayed_target = self._delay_buffer[torch.arange(self.num_envs, device=self.device), delayed_idx, :]
-
         alpha = self.cfg.ema_alpha
         self._processed_joint_pos = alpha * self._processed_joint_pos + (1.0 - alpha) * delayed_target
 
