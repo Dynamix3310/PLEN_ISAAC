@@ -39,7 +39,7 @@ from isaaclab.sim.spawners.from_files import GroundPlaneCfg, spawn_ground_plane
 from isaaclab.utils.math import sample_uniform
 
 from ..plen_issac.actuators import apply_mg90s_proxy
-from . import bench_sysid
+from . import bench_sysid, capture_point
 from .actuators_hifi import (
     apply_backlash_play,
     apply_mg90s_backlash,
@@ -49,6 +49,7 @@ from .actuators_hifi import (
 )
 from .plen_track2_env_cfg import (
     ARM_JOINT_NAMES,
+    ARM_MIRROR_PAIRS,
     CTRL_JOINT_NAMES,
     LEG_JOINT_NAMES,
     SHOULDER_PITCH_JOINT_NAMES,
@@ -131,6 +132,19 @@ class PlenTrack2Env(DirectRLEnv):
             [_ctrl_names.index(n) for n in SHOULDER_PITCH_JOINT_NAMES],
             dtype=torch.long, device=self.device,
         )
+        # Mirror pairs for the arm-symmetry reward and its telemetry, resolved by NAME into the
+        # 16-wide controlled vector. `_arm_mirror_sign` is the s of `q_r + s*q_l = 0` (see
+        # ARM_MIRROR_PAIRS): the two shoulder axes are anti-mirrored in the URDF, so a symmetric
+        # pose is an ANTISYMMETRIC command pair, exactly as with the hip rolls.
+        self._arm_mirror_r = torch.tensor(
+            [_ctrl_names.index(r) for r, _, _ in ARM_MIRROR_PAIRS], dtype=torch.long, device=self.device
+        )
+        self._arm_mirror_l = torch.tensor(
+            [_ctrl_names.index(l) for _, l, _ in ARM_MIRROR_PAIRS], dtype=torch.long, device=self.device
+        )
+        self._arm_mirror_sign = torch.tensor(
+            [s for _, _, s in ARM_MIRROR_PAIRS], dtype=torch.float, device=self.device
+        )
 
         self._torso_body_id, _ = self.contact_sensor.find_bodies("torso")
         l_foot_id, _ = self.contact_sensor.find_bodies("l_foot")
@@ -146,6 +160,18 @@ class PlenTrack2Env(DirectRLEnv):
         r_knee_rid, _ = self.robot.find_bodies("r_knee")
         self._knee_body_ids_robot = l_knee_rid + r_knee_rid  # [l_knee, r_knee]
         self._torso_body_id_robot, _ = self.robot.find_bodies("torso")
+
+        # -- Stage C capture point. Both of these are loop-invariant, so they are built once.
+        self._cp_dirs = capture_point.support_directions(
+            self.cfg.capture_point_n_dirs, self.device, torch.float32
+        )
+        # Per foot, in _feet_body_ids_robot order ([l_foot, r_foot]). The two sole boxes are NOT at
+        # the same place in their own link frames -- they are mirrored in x, because the two ankle
+        # joints hand their child link different frame conventions. Taking one for both puts the
+        # right foot's support region 18.5 mm off. Keyed by name so the order cannot silently rot.
+        self._cp_sole_centers = [
+            capture_point.SOLE_CENTER_B[name] for name in ("l_foot", "r_foot")
+        ]
 
         self._actions = torch.zeros(self.num_envs, self.cfg.action_space, device=self.device)
         self._previous_actions = torch.zeros(self.num_envs, self.cfg.action_space, device=self.device)
@@ -216,6 +242,53 @@ class PlenTrack2Env(DirectRLEnv):
         # unlearnable. Shape (1, J) so it broadcasts, and the per-env draw in _reset_idx spreads
         # around each joint's own centre rather than around a global mean.
         _names = list(CTRL_JOINT_NAMES)
+        # `_bench_names` is the name each joint uses to LOOK ITSELF UP in the bench tables. It is
+        # `_names` unless `swap_hip_roll_bench` is set, in which case the two hip rolls trade
+        # measured identities -- gain, pure delay, slew cap, servo deadband and gear lash.
+        #
+        # 2026-08-07, the decisive test for the operator's 「站立時身體會往右邊歪」. The bench says
+        # the right hip roll is the weaker lateral actuator (FREQ_FIT gain 24.2 against the left's
+        # 37.5, i.e. 65 %, plus 2.5 ms more pure delay and a 25 % wider deadband), and the
+        # hypothesis is that the lean is the policy correctly compensating for it. Swap the two and
+        # retrain: if the lean FLIPS to the left, the bench asymmetry is the cause and the lean
+        # transfers to the robot; if it does not, the asymmetry is elsewhere (URDF, ROM limits) and
+        # has to be found before deployment, because P9 measured these servos 1.68-1.95x worse
+        # weight-bearing than hung and a policy that permanently loads one leg is a hardware risk.
+        #
+        # The handoff names `FREQ_FIT` specifically. This swaps the joint's WHOLE bench identity
+        # instead, because a FREQ_FIT-only swap that failed to flip the lean would not be decisive:
+        # the deadband (0.0185 right against 0.0148 left) and the slew cap (7.35 against 6.06) are
+        # asymmetric too, and would still be sitting there unswapped as an untested explanation.
+        # One flag, one question: "is the bench-measured hip-roll asymmetry the cause?"
+        #
+        # NOT swapped, deliberately: anything that is not a per-joint bench measurement -- the URDF,
+        # the joint limits, the ROM table, the arm chain. Those are the alternative hypothesis.
+        _bench_names = list(_names)
+        if getattr(self.cfg, "swap_hip_roll_bench", False):
+            _i, _j = _names.index("l_hip_l_thigh"), _names.index("r_hip_r_thigh")
+            _bench_names[_i], _bench_names[_j] = _names[_j], _names[_i]
+            print("[T2] swap_hip_roll_bench: l_hip_l_thigh <-> r_hip_r_thigh take each other's "
+                  "measured gain, dead time, slew cap, deadband and lash.")
+        # 2026-08-10. `swap_hip_roll_bench` answers "does the HANDEDNESS matter"; it cannot separate
+        # that from "does ANY change to the pair matter", because a swap moves both joints at once.
+        # This adds the third arm: give BOTH hip rolls the SAME measured identity, so the pair is
+        # symmetric and the only question left is which identity. `both_left` is the strong one
+        # (FREQ_FIT gain 37.5, slew 6.06 rad/s), `both_right` the weak one (24.2, 4.45).
+        #
+        # Read with getattr and defaulting to "", so every cfg that predates this is unchanged --
+        # and it is deliberately NOT folded into `swap_hip_roll_bench`, which stays a bool so the
+        # 2026-08-07 experiment remains reproducible by its own name.
+        _hr_mode = str(getattr(self.cfg, "hip_roll_bench_mode", "") or "")
+        if _hr_mode in ("both_left", "both_right"):
+            _i, _j = _names.index("l_hip_l_thigh"), _names.index("r_hip_r_thigh")
+            _src = _names[_i] if _hr_mode == "both_left" else _names[_j]
+            _bench_names[_i] = _bench_names[_j] = _src
+            print(f"[T2] hip_roll_bench_mode={_hr_mode}: BOTH hip rolls take {_src}'s measured "
+                  "gain, dead time, slew cap, deadband and lash.")
+        elif _hr_mode:
+            raise ValueError(
+                f"hip_roll_bench_mode={_hr_mode!r} is not one of '', 'both_left', 'both_right'"
+            )
         # `max_speed_rad_s` is applied as a HARD SLEW CAP, so it must be fitted where a cap BINDS --
         # at the largest amplitude the bench ran. `BENCH[...].loaded_speed_rad_s` is a median over
         # all four amplitudes, and the robot's traverse rate rises 3-5x across them, so that median
@@ -223,10 +296,10 @@ class PlenTrack2Env(DirectRLEnv):
         # where the machine demonstrably does 6.06. Operator decision, 2026-08-05; the reasoning and
         # the per-amplitude evidence are in `bench_sysid.STEP_SPEED_BY_AMP_RAD_S`.
         self._bench_speed = torch.tensor(
-            bench_sysid.adopted_speed_vector(_names), device=self.device
+            bench_sysid.adopted_speed_vector(_bench_names), device=self.device
         ).unsqueeze(0)
         self._bench_backlash = torch.tensor(
-            bench_sysid.joint_vector(_names, "backlash_rad"), device=self.device
+            bench_sysid.joint_vector(_bench_names, "backlash_rad"), device=self.device
         ).unsqueeze(0)
         self._bench_spread = torch.tensor(
             bench_sysid.spread_vector(_names), device=self.device
@@ -281,7 +354,7 @@ class PlenTrack2Env(DirectRLEnv):
                 bench_sysid.FREQ_FIT[n][1] * 1e-3 if n in bench_sysid.FREQ_FIT
                 else (bench_sysid.MEDIAN_DEAD_TIME_S if self.cfg.hifi.servo_dead_time_uniform
                       else bench_sysid.BENCH[n].dead_time_s)
-                for n in _names
+                for n in _bench_names
             ]
             _servo_dead = torch.tensor(
                 _dead_src, device=self.device
@@ -311,7 +384,7 @@ class PlenTrack2Env(DirectRLEnv):
             # measurements that decided it, are on that constant.
             self._servo_fb_steps = torch.round(
                 torch.tensor(
-                    bench_sysid.joint_vector(_names, "feedback_lag_s"), device=self.device
+                    bench_sysid.joint_vector(_bench_names, "feedback_lag_s"), device=self.device
                 ).unsqueeze(0) * bench_sysid.FEEDBACK_LAG_SCALE / self.physics_dt
             ).long()
             _depth = int(max(self._servo_dead_steps.max().item(), self._servo_fb_steps.max().item()))
@@ -334,7 +407,7 @@ class PlenTrack2Env(DirectRLEnv):
                 [bench_sysid.SERVO_GAIN.get(
                     n, bench_sysid.FREQ_FIT[n][0] if n in bench_sysid.FREQ_FIT
                     else float(self.cfg.hifi.servo_gain))
-                 for n in _names],
+                 for n in _bench_names],
                 device=self.device,
             ).unsqueeze(0).repeat(self.num_envs, 1)
             # The servo's OWN position deadband, PER JOINT and measured (2026-07-29, P4 staircase,
@@ -343,7 +416,7 @@ class PlenTrack2Env(DirectRLEnv):
             # 0.0120. This is the term that decides whether the loop limit-cycles at rest, and the
             # robot's 30 s stationary hold says it must not (bench_sysid.REST_BAND_RAD).
             self._servo_err_deadband = torch.tensor(
-                bench_sysid.joint_vector(_names, "servo_deadband_rad"), device=self.device
+                bench_sysid.joint_vector(_bench_names, "servo_deadband_rad"), device=self.device
             ).unsqueeze(0)
             # The loop's own reference, MOTOR side of the gear lash. It must be a separate state
             # from `_servo_target` (the OUTPUT side, after the play operator): feeding the loop its
@@ -385,18 +458,26 @@ class PlenTrack2Env(DirectRLEnv):
         # hits 0 the slot is zeroed so the critic stops seeing a disturbance that has ended. The
         # reward/termination "forgiveness" this counter used to gate was deleted in Stage A2.
         self._push_window_left = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+
+        # low-frequency lateral-tilt state for the lean-bias reward (see _get_rewards)
+        self._grav_y_ema = torch.zeros(self.num_envs, device=self.device)
+        # low-frequency per-PAIR arm mirror mismatch, for `rew_arm_symmetry_bias` (see _get_rewards)
+        self._arm_mismatch_ema = torch.zeros(self.num_envs, len(ARM_MIRROR_PAIRS), device=self.device)
         self._push_curriculum_scale = float(self.cfg.push_curriculum_start)
 
         self._episode_sums = {
             key: torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
             for key in [
                 "alive", "forward_progress", "foot_placement",
-                "lin_vel_tracking", "ang_vel_tracking", "base_rotation", "base_height",
-                "lin_vel_penalty", "ang_vel_penalty", "feet_air_time",
+                "lin_vel_tracking", "ang_vel_tracking", "base_rotation", "base_height", "lean_bias",
+                "lin_vel_penalty", "ang_vel_penalty", "feet_air_time", "capture_point",
                 "stance_feet_slip", "feet_distance", "knee_distance",
                 "foot_knee_distance", "joint_velocities", "joint_accelerations",
                 "joint_torques", "action_rate", "action_smoothness", "termination",
-                "arm_swing_abs",
+                "arm_default_pose", "arm_symmetry", "arm_symmetry_bias",
+                "arm_swing_abs", "cp_dist_abs", "arm_dev_abs", "arm_asym_abs", "arm_asym_slow",
+                # gait telemetry, NOT rewards -- "is it stepping or is it frozen?"
+                "n_touchdown", "single_support_s", "no_contact_s",
             ]
         }
 
@@ -467,6 +548,33 @@ class PlenTrack2Env(DirectRLEnv):
         # the entire point of the purge (a policy that only perturbs a fixed clock never has to
         # author a step, so it can never author a catch-step either).
         self._target_joint_pos = self._action_scale_vec * self._actions + self._default_ctrl_joint_pos
+
+        # DEPLOY-TIME ARM LOCK (2026-08-09, opt-in and OFF everywhere by default). On the robot the
+        # four arm servos can simply be commanded to a fixed angle and left there: the champion's
+        # arm joints read p10 = median = p90, so they are a static trim, not a control surface.
+        # `scripts/track2_arm_lock_probe.py` measured the cost of doing that at inference time --
+        # locking at the DEFAULT pose is free (96.7 % vs the control's 96.6 % over 4149 push
+        # events, every dv bin within noise), while locking both arms MIRRORED FORWARD costs
+        # ~4 points and loses worst at high dv. This flag exists to TRAIN under the lock that will
+        # actually be deployed, so the policy's observation of its own arms is honest.
+        #
+        # `getattr` rather than a cfg field read: no existing cfg defines `arm_lock_rad`, so every
+        # checkpoint trained before today keeps its exact meaning (hard rule 5, additive only).
+        # The TARGET is overridden, not the action, so `rew_action_rate` still acts on what the
+        # policy actually emits rather than on a constant.
+        _arm_lock = getattr(self.cfg, "arm_lock_rad", None)
+        if _arm_lock is not None:
+            if not hasattr(self, "_arm_lock_vec"):
+                self._arm_lock_local = torch.tensor(
+                    [CTRL_JOINT_NAMES.index(n) for n in ARM_JOINT_NAMES],
+                    dtype=torch.long, device=self.device,
+                )
+                self._arm_lock_vec = torch.tensor(
+                    list(_arm_lock), dtype=torch.float, device=self.device
+                )
+            self._target_joint_pos[:, self._arm_lock_local] = (
+                self._default_ctrl_joint_pos[:, self._arm_lock_local] + self._arm_lock_vec
+            )
 
         if self.cfg.mg90s_hifi:
             # D6 command-path discretization, applied to a(t) BEFORE it enters the delay/EMA chain:
@@ -640,14 +748,18 @@ class PlenTrack2Env(DirectRLEnv):
         # Stage A2: the two gait-clock sin/cos slots are GONE (obs 80 -> 72). There is no clock to
         # publish, in sim or on the robot, and the deployed controller must stop sending one -- see
         # the Stage E deploy-contract v3 item in TRACK2_PLAN.md.
+        # Track 3 (`drop_joint_obs`): the two joint blocks are the potentiometers, and the whole
+        # point is a robot with no wiper taps at all. Omitted rather than zeroed, so the width
+        # really is 40 and the network cannot spend capacity on a constant. The policy keeps its own
+        # last action, which is exactly the open-loop joint estimate the firmware would have.
+        joint_blocks = () if cfg.drop_joint_obs else (noisy_joint_pos_rel, noisy_joint_vel)
         proprio = torch.cat(
             (
                 self._commands,
                 torso_accel,
                 torso_gyro,
                 torso_gravity,
-                noisy_joint_pos_rel,
-                noisy_joint_vel,
+                *joint_blocks,
                 self._actions,
                 l_foot_accel,
                 l_foot_gyro,
@@ -727,10 +839,17 @@ class PlenTrack2Env(DirectRLEnv):
         gravity_b = self.robot.data.projected_gravity_b
 
         # -- velocity tracking --
+        # The kernel sharpness is a cfg field, not a literal, because it DIVERGES from the
+        # proposal's 1000 for a walking reason that a zero-command standing task voids. See
+        # `lin_vel_tracking_sharpness` in the cfg -- the A/B is one number.
         lin_vel_err = torch.sum(torch.square(lin_vel_b[:, :2] - self._commands[:, :2]), dim=1)
-        r_lin_vel_tracking = torch.exp(-50.0 * lin_vel_err) * cfg.rew_lin_vel_tracking * dt
+        r_lin_vel_tracking = (
+            torch.exp(-cfg.lin_vel_tracking_sharpness * lin_vel_err) * cfg.rew_lin_vel_tracking * dt
+        )
         ang_vel_err = torch.square(ang_vel_b[:, 2] - self._commands[:, 2])
-        r_ang_vel_tracking = torch.exp(-50.0 * ang_vel_err) * cfg.rew_ang_vel_tracking * dt
+        r_ang_vel_tracking = (
+            torch.exp(-cfg.ang_vel_tracking_sharpness * ang_vel_err) * cfg.rew_ang_vel_tracking * dt
+        )
 
         # -- forward progress: a LINEAR, direction-aware reward for ACTUALLY translating in the
         # commanded direction. lin_vel_tracking's exp(-50*err^2) saturates and pays a standing --
@@ -746,6 +865,29 @@ class PlenTrack2Env(DirectRLEnv):
 
         # -- posture / velocity penalties --
         r_base_rotation = torch.sum(torch.square(gravity_b[:, :2]), dim=1) * cfg.rew_base_rotation * dt
+
+        # -- LEAN BIAS: the LOW-FREQUENCY part of the roll, penalised on its own (2026-08-08) --
+        #
+        # `base_rotation` above is INSTANTANEOUS, and a catch step is a deliberate roll -- so
+        # raising its weight to stop the standing lean also charges for the recovery that Stage C
+        # exists to produce. Measured, 400 iterations from the same checkpoint: -2.5 -> roll -12.0
+        # deg / survival 50.9 %, -25 -> -9.0 deg / 50.8 %, -60 -> **-0.6 deg / 24.8 %**, with the
+        # step collapsing 11.7 -> 3.8 mm and the plant sliding 185 -> 290 ms. The lean was cured by
+        # giving up the catch step, which is not a cure.
+        #
+        # This term separates the two by TIME SCALE instead of by magnitude. `_grav_y_ema` is a
+        # first-order filter on the lateral gravity component with `lean_bias_tau_s` (2 s default);
+        # a permanent lean passes through it undiminished, while a 0.3 s recovery roll reaches only
+        # ~15 % of its amplitude and, being squared, about 2 % of its cost. At weight -25 a 12 deg
+        # STANDING lean costs 25 % of the alive stream while a 12 deg transient costs ~0.6 %.
+        #
+        # Deliberately roll-only: pitch is not the problem, and a forward lean is how a biped
+        # accelerates into a step (the reason the main line halved `base_rotation` in the first
+        # place). Weight 0.0 by default, so the term exists and is measurable without changing any
+        # existing run.
+        a = float(self.step_dt) / max(1e-6, float(cfg.lean_bias_tau_s))
+        self._grav_y_ema = (1.0 - a) * self._grav_y_ema + a * gravity_b[:, 1]
+        r_lean_bias = torch.square(self._grav_y_ema) * cfg.rew_lean_bias * dt
         base_height = self.robot.data.root_pos_w[:, 2]
         r_base_height = (
             torch.square(torch.clamp(base_height - cfg.base_height_target, max=0.0)) * cfg.rew_base_height * dt
@@ -768,6 +910,33 @@ class PlenTrack2Env(DirectRLEnv):
         )
 
         feet_pos_w = self.robot.data.body_pos_w[:, self._feet_body_ids_robot, :]  # (N, 2, 3) [l,r]
+
+        # -- Stage C: the capture-point objective, r_cp = -k * dist(xi, S). Dense, no window, no
+        # deadzone, self-zeroing at rest. Derivation and the three properties it is built to have
+        # are in capture_point.py; scripts/track2_capture_point_gate.py proves them on synthetic
+        # inputs with no simulator, which is the only reason this term can be trusted before it is
+        # ever trained. Two things it is easy to get wrong and this does not:
+        #   * the CoM is mass-weighted over `body_com_pos_w`. `body_pos_w` -- which the plan named
+        #     -- is an alias for the LINK FRAME ORIGIN, and every link's own CoM is offset from it;
+        #     `root_pos_w` would be worse still. At a 2.4 cm target both are first-order errors.
+        #   * masses are read LIVE, so the added-mass domain randomisation moves the CoM with them.
+        body_mass = self.robot.root_physx_view.get_masses().to(self.device)
+        com_pos_w, com_vel_w = capture_point.com_state(
+            self.robot.data.body_com_pos_w, self.robot.data.body_com_lin_vel_w, body_mass
+        )
+        sole_corners_w = capture_point.sole_corners_w(
+            self.robot.data.body_link_pos_w[:, self._feet_body_ids_robot, :],
+            self.robot.data.body_link_quat_w[:, self._feet_body_ids_robot, :],
+            self._cp_sole_centers,
+            capture_point.SOLE_HALF_EXTENT,
+        )
+        cp_out = capture_point.capture_point_distance(
+            com_pos_w, com_vel_w, sole_corners_w, actual_contact, self._cp_dirs,
+            min_height=cfg.capture_point_min_height,
+            flight_distance=cfg.capture_point_flight_dist,
+            max_distance=cfg.capture_point_max_dist,
+        )
+        r_capture_point = cp_out["dist"] * cfg.rew_capture_point * dt
 
         feet_lin_vel = self.robot.data.body_lin_vel_w[:, self._feet_body_ids_robot, :2]  # (N, 2, 2) xy
         feet_ang_vel_z = self.robot.data.body_ang_vel_w[:, self._feet_body_ids_robot, 2]  # (N, 2)
@@ -824,7 +993,31 @@ class PlenTrack2Env(DirectRLEnv):
         # reference has no meaning; re-pointing it at the default pose would be a different term
         # with a different effect (it would pay for standing rigidly), so Stage C decides that
         # deliberately rather than inheriting it here by accident.
-        r_joint_velocities = torch.sum(torch.square(joint_vel), dim=1) * cfg.rew_joint_velocities * dt
+        # -- THE ARMS (2026-08-08): two candidate terms, both default 0.0, both computed here so
+        # their TELEMETRY exists in every run whether or not the weight is on. `joint_pos_rel` is
+        # already the deviation from the default pose, so "zero" means the nominal arm pose.
+        arm_dev = joint_pos_rel[:, self._arm_slice]                        # (N, 4)
+        arm_dev_sq = torch.sum(torch.square(arm_dev), dim=1)               # (N,)
+        # mismatch within each mirror pair: q_r + s*q_l, zero for a mirrored arm pose at any
+        # amplitude, so an arm SWING is free and only a lopsided one pays.
+        arm_mismatch = (
+            joint_pos_rel[:, self._arm_mirror_r]
+            + self._arm_mirror_sign.unsqueeze(0) * joint_pos_rel[:, self._arm_mirror_l]
+        )                                                                  # (N, 2)
+        arm_mismatch_sq = torch.sum(torch.square(arm_mismatch), dim=1)     # (N,)
+        r_arm_default_pose = arm_dev_sq * cfg.rew_arm_default_pose * dt
+        r_arm_symmetry = arm_mismatch_sq * cfg.rew_arm_symmetry * dt
+        # LOW-PASSED mismatch (2026-08-09), the same construction as `lean_bias` and for the same
+        # reason: the instantaneous term above cannot tell a permanently lopsided arm from an arm
+        # helping a catch step, and measured, taxing both relocated the asymmetry into the torso.
+        # Each PAIR is filtered separately and then squared, so a mirrored swing -- mismatch ~0 at
+        # every instant -- stays ~0 through the filter and is free at any amplitude.
+        a_arm = float(self.step_dt) / max(1e-6, float(cfg.arm_symmetry_tau_s))
+        self._arm_mismatch_ema = (1.0 - a_arm) * self._arm_mismatch_ema + a_arm * arm_mismatch
+        r_arm_symmetry_bias = (
+            torch.sum(torch.square(self._arm_mismatch_ema), dim=1) * cfg.rew_arm_symmetry_bias * dt
+        )
+
         r_joint_velocities = torch.sum(torch.square(joint_vel), dim=1) * cfg.rew_joint_velocities * dt
         r_joint_accelerations = torch.sum(torch.square(joint_acc), dim=1) * cfg.rew_joint_accelerations * dt
         r_joint_torques = torch.sum(torch.square(joint_torque), dim=1) * cfg.rew_joint_torques * dt
@@ -857,6 +1050,32 @@ class PlenTrack2Env(DirectRLEnv):
         self._episode_sums["arm_swing_abs"] += (
             torch.mean(torch.abs(joint_pos_rel[:, self._shoulder_pitch_local]), dim=1) * dt
         )
+        # telemetry only: the UNWEIGHTED arm deviation and arm mirror-mismatch, in rad^2-seconds,
+        # so any run reports how lopsided its arms are without that being entangled with whichever
+        # arm weight (if any) that run had on. Reads ~0 for a symmetric pose either way; the two
+        # separate only when the arms move TOGETHER (deviation grows, mismatch stays ~0).
+        self._episode_sums["arm_dev_abs"] += arm_dev_sq * dt
+        self._episode_sums["arm_asym_abs"] += arm_mismatch_sq * dt
+        # the LOW-PASSED mismatch, telemetry only: this is the PERSISTENT part, so a run whose arms
+        # swing symmetrically reads ~0 here while `arm_asym_abs` above still moves.
+        self._episode_sums["arm_asym_slow"] += torch.sum(torch.square(self._arm_mismatch_ema), dim=1) * dt
+        # telemetry only: the UNWEIGHTED capture-point excursion, in metre-seconds, so that Stage D
+        # can read how far outside support the robot actually got without that being entangled with
+        # whatever `rew_capture_point` happens to be set to in the run being read.
+        self._episode_sums["cp_dist_abs"] += cp_out["dist"] * dt
+
+        # telemetry only: IS IT STEPPING, OR IS IT FROZEN? `cp_dist_abs` cannot tell those apart --
+        # a small excursion is produced both by a real catch step (support polygon moves to meet the
+        # capture point) and by a rigid ankle-only stand that simply has not been pushed hard enough
+        # yet. The second is the 「站立不動」 local optimum the proposal points RND at, and it is the
+        # one that collapses when the push curriculum reaches full dv. Without these three there is
+        # no scalar that separates them and the answer waits for the GUI.
+        # NOTE `feet_air_time`'s episode sum is identically 0 now (Stage C set its weight to 0), so
+        # it cannot serve as the "is a foot ever off the ground" read-out it looks like it is.
+        contact_n = actual_contact.sum(dim=1)
+        self._episode_sums["n_touchdown"] += first_contact.float().sum(dim=1)
+        self._episode_sums["single_support_s"] += (contact_n == 1).float() * dt
+        self._episode_sums["no_contact_s"] += (contact_n == 0).float() * dt
 
         # -- termination (not dt-scaled: one-time penalty, not a rate) --
         r_termination = self.reset_terminated.float() * cfg.rew_termination
@@ -867,15 +1086,20 @@ class PlenTrack2Env(DirectRLEnv):
             "lin_vel_tracking": r_lin_vel_tracking,
             "ang_vel_tracking": r_ang_vel_tracking,
             "base_rotation": r_base_rotation,
+            "lean_bias": r_lean_bias,
             "base_height": r_base_height,
             "lin_vel_penalty": r_lin_vel_penalty,
             "ang_vel_penalty": r_ang_vel_penalty,
             "feet_air_time": r_feet_air_time,
+            "capture_point": r_capture_point,
             "stance_feet_slip": r_stance_feet_slip,
             "foot_placement": r_foot_placement,
             "feet_distance": r_feet_distance,
             "knee_distance": r_knee_distance,
             "foot_knee_distance": r_foot_knee_distance,
+            "arm_default_pose": r_arm_default_pose,
+            "arm_symmetry": r_arm_symmetry,
+            "arm_symmetry_bias": r_arm_symmetry_bias,
             "joint_velocities": r_joint_velocities,
             "joint_accelerations": r_joint_accelerations,
             "joint_torques": r_joint_torques,
@@ -920,6 +1144,8 @@ class PlenTrack2Env(DirectRLEnv):
         self._servo_target[env_ids] = self._default_ctrl_joint_pos[env_ids]
         # A reset ends any in-flight disturbance -- clear the window and the privileged push obs
         # together, so a fresh episode never inherits a stale impulse.
+        self._grav_y_ema[env_ids] = 0.0
+        self._arm_mismatch_ema[env_ids] = 0.0
         self._push_window_left[env_ids] = 0
         self._push_force_b[env_ids] = 0.0
         self._push_torque_b[env_ids] = 0.0

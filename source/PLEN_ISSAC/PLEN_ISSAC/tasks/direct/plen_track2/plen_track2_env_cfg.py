@@ -62,6 +62,28 @@ CTRL_JOINT_NAMES = LEG_JOINT_NAMES + ARM_JOINT_NAMES
 # drive them died with the rest of the reference layer (Stage A2).
 SHOULDER_PITCH_JOINT_NAMES = ["torso_r_shoulder", "torso_l_shoulder"]
 
+# The two MIRROR PAIRS of arm joints, with the sign `s` for which a mirror-symmetric arm pose
+# satisfies `q_right + s * q_left = 0` (both measured relative to the default pose). Derived from
+# the URDF axes rather than assumed, and confirmed by the pinned kinematic mirror test in
+# `scripts/track2_symmetry_probe.py` section E -- get this sign wrong and `rew_arm_symmetry`
+# rewards the asymmetric pose it exists to remove.
+#
+#   torso_r_shoulder  origin rpy (+pi/2, -pi/2, 0) -> world axis (0, -1, 0)
+#   torso_l_shoulder  origin rpy (-pi/2, -pi/2, 0) -> world axis (0, +1, 0)
+# A mirror in the robot's own xz plane leaves a y-axis rotation unchanged (angular velocity is a
+# pseudovector: reflection about xz maps w -> (-wx, +wy, -wz)), so a mirrored pair must produce the
+# SAME world rotation -- and with opposite world axes that needs opposite joint signs.
+#
+#   r_shoulder_rs_servo -> world axis (-1, 0, 0)
+#   l_shoulder_ls_servo -> world axis (-1, 0, 0)
+# An x-axis rotation FLIPS under the same mirror, so an identical world axis on both sides again
+# needs opposite joint signs. The URDF limits agree (-0.15..+1.57 against -1.57..+0.15), unlike the
+# hip rolls, which are PARALLEL and whose limits are identical (see TRACK2_LOG.md 2026-08-08).
+ARM_MIRROR_PAIRS = [
+    ("torso_r_shoulder", "torso_l_shoulder", +1.0),
+    ("r_shoulder_rs_servo", "l_shoulder_ls_servo", +1.0),
+]
+
 
 @configclass
 class EventCfg:
@@ -150,6 +172,28 @@ class PlenTrack2EnvCfg(DirectRLEnvCfg):
     state_space = 132
     # Phase 7-style rolling proprio-history window length for the student obs key. 0 = off (PPO).
     student_history_len = 0
+
+    # TRACK 3: drop the two 16-wide joint blocks (measured position and velocity) from the ACTOR's
+    # observation, taking it 72 -> 40 and the state 132 -> 100. The critic keeps its noiseless
+    # privileged copy, so this is an asymmetric actor-critic, not a blinded critic.
+    #
+    # WHY IT EXISTS. Those 32 slots are the potentiometers, and on the real robot the wiper tap is
+    # the single largest source of trouble: it is what makes the servos slam (the operator's 10-vs-6
+    # observation -- the four arms and both hip yaws have no tap and do not shake), it glitches
+    # 4-7 deg faster than the joint can physically move, and one broken wiper wire disqualified
+    # every standing measurement taken before 2026-08-11. A policy that never had those inputs
+    # cannot be hurt by any of it, and the taps could then come off the robot entirely.
+    #
+    # WHAT IS AND IS NOT KNOWN. Track 1's `no_encoder_ablation.py` (2026-07-24) showed a WALKING
+    # policy TRAINED WITH the pots collapses when they are swapped for its own commands at
+    # inference -- ~150x more falls. That is an out-of-distribution result about one trained policy,
+    # NOT evidence that the task is unsolvable without the inputs, and nobody has trained one
+    # without them. Standing also leans on the IMUs far more than walking does: what remains here is
+    # three IMUs (torso and both feet), projected gravity, the commands, and -- already present, for
+    # free -- the policy's own last action, which IS the open-loop joint estimate.
+    #
+    # Default False, so every existing checkpoint keeps its meaning.
+    drop_joint_obs: bool = False
 
     # simulation
     sim: SimulationCfg = SimulationCfg(dt=1 / 1000, render_interval=decimation)
@@ -270,11 +314,82 @@ class PlenTrack2EnvCfg(DirectRLEnvCfg):
     rew_lin_vel_tracking = 2.0
     rew_forward_progress = 35.0
     rew_ang_vel_tracking = 1.0
+    # Proposal (C802) 四.4b says -5.0. The main line halved it on 2026-07-13 because -5.0 "kept the
+    # torso bolt-upright ... which also resists the slight forward lean a biped uses to accelerate
+    # into a step". That is a WALKING reason and Stage D does not walk -- a standing task wants the
+    # torso bolt-upright. Second Stage D A/B candidate after lin_vel_tracking_sharpness, and for
+    # the same reason: measure before moving it.
     rew_base_rotation = -2.5
+    # Roll-only, LOW-FREQUENCY lean penalty (2026-08-08). `rew_base_rotation` cannot fix the
+    # standing lean without charging for the catch step, because it is instantaneous and a catch
+    # step IS a roll -- measured: -60 straightens the robot to -0.6 deg and halves survival
+    # (50.9 -> 24.8 %) while the step collapses 11.7 -> 3.8 mm. This term filters the lateral
+    # gravity component with `lean_bias_tau_s` first, so a permanent lean pays in full and a 0.3 s
+    # recovery roll pays ~2 % of that. 0.0 = off, which is every run before 2026-08-08.
+    #
+    # SCALE: a permanent 12 deg lean is sin^2(12 deg) = 0.0433, so weight -25 costs 1.08/s against
+    # the alive stream's 4.0/s -- 27 %, i.e. genuinely expensive -- while the same 12 deg held for
+    # 0.3 s costs about 0.6 %.
+    rew_lean_bias = 0.0
+    lean_bias_tau_s = 2.0
+    # -- THE ARMS (2026-08-08). Operator, on the champion's GUI: 「右手還是伸出來，左手則保持原位」.
+    # Measured on that checkpoint: `torso_r_shoulder` +735.9 mrad (42.2 deg) against
+    # `torso_l_shoulder` -10.5 mrad, and `r_shoulder_rs_servo` sits at -124.5 mrad with p10 = median
+    # = p90, i.e. PINNED at its stop rather than held. Stage A2 deleted both `rew_arm_posture` and
+    # `rew_joint_positions`, so nothing in the reward set says where an arm should be: the velocity,
+    # acceleration and torque penalties all charge for arm MOTION and a static asymmetric pose
+    # costs exactly zero. It is not a disguised lean (the arm cluster's lateral CoM offset is
+    # +1.41 mm, and `torso_*_shoulder` is the fore-aft PITCH joint), but it is a sim2real risk: an
+    # arm resting on its stop is an arm that will fight that stop on the robot.
+    #
+    # Two candidate terms, deliberately answering DIFFERENT questions. Both default 0.0.
+    #
+    #   `rew_arm_default_pose`  sum((q_arm - default)^2). Simple and absolute, but it also forbids
+    #                           the arms from contributing at all, and D4 warns the arms are the
+    #                           cheapest source of angular momentum (which is why
+    #                           `action_scale_arms` is 0.15 against the legs' 0.25).
+    #   `rew_arm_symmetry`      sum over ARM_MIRROR_PAIRS of (q_r + s*q_l)^2. The arms may move,
+    #                           but must move TOGETHER. Costs nothing for a mirrored arm swing.
+    #
+    # SCALE: on the champion the deviation sum is 0.558 rad^2 and the mismatch sum is 0.551 rad^2 --
+    # near-identical, because one arm holds ~0 -- so the same weight buys the same initial pressure
+    # from either term. Weight -4.0 charges 2.2/s against the alive stream's 4.0/s (55 %), i.e. the
+    # same order as the lean-bias term the policy actually pays (43 %).
+    #
+    # WATCH SURVIVAL. `rew_base_rotation = -60` straightened the torso by DELETING the catch step;
+    # a term that takes the arms away can do the same thing, so every arm run is judged on survival
+    # and `lateral_step_m` as well as on the arm angles.
+    rew_arm_default_pose = 0.0
+    rew_arm_symmetry = 0.0
+    # -- THE ARM TERM, RESHAPED (2026-08-09). `rew_arm_symmetry` above is INSTANTANEOUS, and that is
+    # the same defect `rew_base_rotation` had against the standing lean: it cannot tell a permanently
+    # lopsided arm from an arm swinging asymmetrically to help a catch step. D4 says the arms are the
+    # policy's cheapest source of angular momentum, so charging for that motion takes away a recovery
+    # tool -- and measured, that is what happened: with `rew_arm_symmetry = -4.0` the arms came right
+    # (mismatch 0.551 -> 0.0275) and the STANDING LEAN came back (-2.48 -> -9.32 deg), because the
+    # policy relocated the asymmetry into the torso, where it costs 2.10/s against the arms' 2.20/s.
+    #
+    # This term applies the fix that worked for the lean: separate the two by TIME SCALE. The mirror
+    # mismatch is low-passed with `arm_symmetry_tau_s` (2 s, same as the lean) and the SQUARE of that
+    # is penalised, so a permanent lopsided pose pays in full while a 0.3 s asymmetric arm swing
+    # reaches ~15 % of amplitude and ~2 % of the cost -- ratio ~45x, the same as `rew_lean_bias`.
+    #
+    # SCALE: at the champion's permanent mismatch of 0.551 rad^2 a weight of -4.0 charges 2.2/s
+    # against the alive stream's 4.0/s, i.e. exactly what the instantaneous version charged for the
+    # same STATIC defect. The whole change is what it stops charging for.
+    rew_arm_symmetry_bias = 0.0
+    arm_symmetry_tau_s = 2.0
     rew_base_height = -0.2
     rew_lin_vel_penalty = -0.1
     rew_ang_vel_penalty = -0.2
-    rew_feet_air_time = 2.0
+    # Stage C: DROPPED for the standing task. A catch step takes ~0.12 s, so it scores NEGATIVE
+    # against a 0.2 s threshold -- the term would charge for exactly the behaviour Stage D wants.
+    # Zeroed rather than deleted, unlike Stage A's purge: those terms scored against a reference
+    # and a gait clock that no longer exist, so there was nothing left to revive, whereas this one
+    # is intact and Stage F brings it back ("what changes is cfg only"). The Stage C gate's
+    # "purged term's episode sum is exactly 0" check presupposes the term still exists to be
+    # summed. Re-derive the threshold against the Stage-B actuator before Stage F turns it back on.
+    rew_feet_air_time = 0.0
     feet_air_time_threshold = 0.2
     rew_stance_feet_slip = -1.0
     rew_foot_placement = 0.0
@@ -291,6 +406,46 @@ class PlenTrack2EnvCfg(DirectRLEnvCfg):
     rew_alive = 4.0
 
     ##
+    # Stage C -- the capture-point objective. See capture_point.py for the derivation and
+    # scripts/track2_capture_point_gate.py for the properties, all checked without a simulator.
+    ##
+    # r_cp = rew_capture_point * dist(xi, S), dense, dt-scaled, no window and no deadzone.
+    # WEIGHT ANCHORING, so this is a stated scale rather than a taste: the alive stream is +4.0/s,
+    # so -40 makes the capture-point penalty
+    #   * 24 % of alive at dist 0.024 m, the Stage D acceptance lateral step;
+    #   * exactly equal to alive at dist 0.100 m, i.e. ~1.5x the support polygon's own half-width,
+    #     past which staying upright has earned nothing.
+    # Sweep it in Stage D if the policy either ignores the push or over-reacts to it -- but ALONE,
+    # never in the same run as an RND-weight change.
+    rew_capture_point = -40.0
+    capture_point_n_dirs = 32  # support-function directions. Error bound 1-cos(pi/K) = 0.48 % here.
+    capture_point_min_height = 0.02  # floor on h before sqrt(g/h). Numerical guard, not shaping.
+    # What dist reads when NEITHER foot is in contact and no support polygon exists. A catch step
+    # is single support, so this is a hop or a fall, not the target behaviour. 0.30 m is ~4.5x the
+    # stance half-width, i.e. "no support = maximally uncontrolled"; at weight -40 it costs 12/s
+    # against alive's 4/s. Explicit and separately tunable because it is a modelling choice.
+    capture_point_flight_dist = 0.30
+    capture_point_max_dist = 0.50  # clamp so one diverging episode cannot dominate the return
+
+    ##
+    # Command-tracking kernel sharpness. exp(-sharpness * err^2).
+    ##
+    # THESE TWO DIVERGE FROM THE PROPOSAL AND THE DIVERGENCE IS DELIBERATE -- but its reason is a
+    # WALKING reason, and Stage D pins the commands to zero. Proposal (C802) 四.4a specifies
+    # exp(-1000*(v_xy-v_cmd)^2); the main line walked it 1000 -> 250 -> 50 because at 1000 "zero
+    # gradient [was] ever measured" with commands up to 0.2 m/s. At v_cmd = 0 that reason is gone:
+    # exp(-1000*v^2) still halves at |v| = 2.6 cm/s, which is precisely the scale a standing task
+    # cares about, whereas exp(-50*v^2) does not halve until 11.8 cm/s and so pays a drifting robot
+    # nearly full marks. The counter-argument is that at 1000 the term is numerically dead during a
+    # dv 0.2 recovery (exp(-40)), leaving the whole recovery gradient to rew_capture_point -- which
+    # is arguably where it belongs. NOT CHANGED HERE: there is no Stage C measurement that settles
+    # it, and the standing rule is to add the knob and move what ships only when a measurement says
+    # to. This is the FIRST Stage D A/B, and it is now one number.
+    # ang matches the proposal exactly (-50) and is untouched.
+    lin_vel_tracking_sharpness = 50.0
+    ang_vel_tracking_sharpness = 50.0
+
+    ##
     # Hip-roll position-limit override (TRACK2_SIM2REAL.md 1c/1e) -- redundant with the URDF now
     ##
     # real_urdf/plen_real.urdf already carries symmetric +-0.55 rad hip-roll limits, so the
@@ -299,6 +454,27 @@ class PlenTrack2EnvCfg(DirectRLEnvCfg):
     # re-converting a USD. A float x rewrites both hip-roll joints to (-x, +x) after articulation
     # init. CHANGES CHECKPOINT SEMANTICS: a policy trained against a wall balances against it.
     hip_roll_limit_override: float | None = None
+
+    # A/B ONLY -- mirror the two hip rolls' MEASURED identities into each other (gain, pure delay,
+    # slew cap, servo deadband, gear lash). Exists to answer one question, asked by the operator on
+    # 2026-08-07 after seeing the robot stand tilted to the right: is that lean the policy
+    # compensating for the bench's right-hip-roll asymmetry (FREQ_FIT gain 24.2 vs the left's 37.5)
+    # or is it something else? Swap and retrain: the lean flips => the bench is the cause and the
+    # behaviour transfers; it does not flip => look at the URDF and the ROM limits, before
+    # deployment, because permanently loading one leg is a hardware risk on servos P9 measured
+    # 1.68-1.95x worse weight-bearing than hung.
+    #
+    # NOT A DEPLOYABLE CONFIG: it tells the policy the robot's two hip rolls are the mirror image
+    # of what they measure. See `plen_track2_env.py`'s `_bench_names` for exactly what moves.
+    swap_hip_roll_bench: bool = False
+
+    # 2026-08-10. "" leaves both hip rolls on their own measured identity. "both_left" gives BOTH
+    # the LEFT one's (the strong actuator: FREQ_FIT gain 37.5, slew 6.06 rad/s, deadband 0.0148);
+    # "both_right" gives both the RIGHT one's (the weak actuator: 24.2, 4.45, 0.0185). This is the
+    # symmetric third arm the swap cannot provide -- a swap moves both joints at once, so on its own
+    # it cannot separate "the HANDEDNESS matters" from "any change to the pair matters".
+    # NOT DEPLOYABLE either way: one of the two joints is being described as hardware it is not.
+    hip_roll_bench_mode: str = ""
 
     ##
     # Measured range-of-motion limits (T11, 2026-07-29) -- replaces the URDF's on the 12 leg joints
@@ -428,6 +604,339 @@ class PlenTrack2HiFiEnvCfg(PlenTrack2EnvCfg):
 
 
 @configclass
+class PlenTrack2StandEnvCfg(PlenTrack2HiFiEnvCfg):
+    """Stage D -- standing balance with a lateral catch step. CFG ONLY, no new env code.
+
+    Subclasses the HI-FI env because the hi-fi actuator stack is the one Stage B validated against
+    the bench; training the catch step against the proxy actuator would be measuring a servo the
+    robot does not have.
+
+    **The commands are pinned to zero and the push impulse drives the whole task.** Nothing else
+    changes: same 16/72/132 dims, same reward set, same actuator chain, so a Stage F warm-start
+    from this checkpoint stays legal (D5) and the only difference is the command distribution --
+    which is exactly what TRACK2_PLAN.md Stage F says should change.
+
+    Pinning is done by collapsing the sampling ranges rather than by special-casing the env, so
+    there is no zero-command branch to diverge from the walking path. Two reward terms self-zero as
+    a consequence -- `forward_progress` (weight 35.0, the heaviest in the set) and `foot_placement`
+    both multiply by `sign(cmd_x)` -- and `scripts/track2_capture_point_gate.py --isaac` asserts
+    both read episode sum exactly 0 over a 200-step rollout rather than assuming it.
+
+    **The acceptance dv must never exceed the maximum TRAINED dv.** `velocity_range` stays at
+    +-0.30 m/s peak, but the curriculum ramps `push_curriculum_start` 0.3 -> 1.0 over
+    `push_curriculum_iters` = 2000 iterations, so **the maximum dv actually trained is
+    0.30 * (0.3 + 0.7 * min(iter/2000, 1))** -- it is 0.2475 at iteration 1500 and only reaches
+    0.30 at 2000. Train past 2000 before accepting anything at dv 0.30. This is the rule the A3
+    divisor bug broke by accident, and it invalidated four runs.
+    """
+
+    # Commands pinned to zero. The task is "do not move, whatever is done to you".
+    command_lin_vel_x_range = (0.0, 0.0)
+    command_lin_vel_y_range = (0.0, 0.0)
+    command_ang_vel_z_range = (0.0, 0.0)
+
+    # -- THE STANDING LEAN, FIXED (2026-08-08). Default for the STAND FAMILY ONLY; the base
+    # `PlenTrack2EnvCfg` keeps 0.0, so `PLEN-Track2-Flat-*` and every checkpoint trained before
+    # today are untouched and unchanged in meaning.
+    #
+    # Measured, same recipe and warm start, 2500 iterations: base roll -10.44 deg without the term
+    # against **-2.48 deg** with it -- which is the ZERO-LATENCY policy's number (-2.55 deg) reached
+    # while training at the real 26-42 ms transport -- and survival at the hardest push band
+    # 25.3 % -> 40.5 %, plant 160 -> 150 ms. The operator confirmed it by eye:
+    # 「他現在身體確實沒什麼歪」.
+    #
+    # THE TERM MUST BE ON FROM THE START. Applied to an already-leaning checkpoint it barely works
+    # (-80 moves -12.0 -> -9.6 deg in 400 iterations); from `model_1250` the lean never develops.
+    # That is why this is a DEFAULT and not something to switch on later in a run.
+    rew_lean_bias = -80.0
+
+    # -- the push range, SET FROM A MEASUREMENT (2026-08-06, scripts/track2_splay_probe.py) --
+    #
+    # A catch step is only worth training where it is both NECESSARY and POSSIBLE:
+    #
+    #   dv_stand = 0.409 m/s   below it the capture point never leaves the support polygon, so
+    #                          `dist(xi, S)` is identically 0, no gradient asks for a step, and
+    #                          standing firm is the CORRECT answer
+    #   dv_step ~= 0.56 m/s    above it no step the action space can reach gets the foot far
+    #                          enough out to help
+    #
+    # The first run of Stage D used +-0.30, which is **entirely inside the "unnecessary" region**.
+    # That is why its policy stood on splayed feet through every push and never stepped: it was not
+    # failing to learn a catch step, it was correctly declining to take one. Measured on that run:
+    # support half-width 46.7 mm against a peak capture-point excursion of 28 mm.
+    #
+    # 0.50 sits between the two bounds. Do not raise it past ~0.56 without re-running the probe --
+    # the ceiling is set by `action_scale` (0.25 rad on the legs), NOT by the URDF's +-0.55 rad hip
+    # roll, because the action is `default + action_scale * action` with action in [-1, 1].
+    #
+    # **`action in [-1, 1]` IS FALSE (2026-08-07).** There is no `clip_actions` in `PPORunnerCfg`
+    # and no clamp in `_pre_physics_step`, and the Stage D checkpoint commands its right hip roll to
+    # -503 mrad off default -- |action| = 2.01 -- after which the JOINT LIMIT, not `action_scale`,
+    # is what stops it (`track2_lean_probe.py`). So `dv_step ~ 0.56` is a bound on the wrong
+    # quantity and is too small by an unmeasured amount. Re-derive it with a sweep that goes past
+    # +-1.0 before raising this. Nothing measured so far depends on the exact value: the window
+    # 0.409-0.56 is where the acceptance numbers were taken, and both ends are still inside the
+    # trained distribution.
+    push_velocity_range = (-0.50, 0.50)
+
+    # Warm starts resume at the impulse the previous checkpoint had reached, not at 0.3 of the NEW
+    # range -- 0.45 * 0.50 = 0.225 m/s is where `model_1250` left off.
+    push_curriculum_start = 0.45
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.events.push_robot.params["velocity_range"] = self.push_velocity_range
+    # The command curriculum scales a command that is identically zero, so it can only add
+    # confusing telemetry. Frozen at 1.0 so `_cmd_scale` reads as "not in use" rather than
+    # wandering on survival like it does in the walking task.
+    cmd_curriculum_frozen = True
+    cmd_curriculum_init = 1.0
+
+
+@configclass
+class PlenTrack2StandNoLatencyEnvCfg(PlenTrack2StandEnvCfg):
+    """Stage D ABLATION: the standing task with the deploy TRANSPORT DELAY removed. Nothing else.
+
+    This is the experiment that decides whether latency is the wall, and it is the one thing the
+    whole 2026-08-06/07 argument rested on without ever being tested.
+
+    The budget, from measured numbers: a catch step costs the best hip roll
+    `STEP_T90_BY_AMP_MS['l_hip_l_thigh'][15]` = 91.0 ms (command instant to 90 % of travel, dead
+    time already inside it) plus 34 ms of deploy transport = **125.0 ms**, against a LIPM
+    divergence constant `1/omega` = **121.6 ms** at the measured CoM height of 0.145 m. That is
+    3.4 ms over, and the overrun does not shrink with dv because every catch step in the trained
+    range is a 5-16 deg move that lands in the same 15 deg t90 cell.
+
+    Setting `transport_delay_range_ms = (0, 0)` drops the floor to 91.0 ms -- 30 ms UNDER budget --
+    while leaving the servo's own dead time, the first-order loop, backlash, quantization, the
+    zero-order hold and the drop-out process exactly as Stage B fitted them. So this asks one
+    question and one only: **given time, does the policy produce the catch step?**
+
+    * catch step appears here but not in `PLEN-Track2-Stand-v0` => latency IS the wall, and the fix
+      is the UART downlink tail (already blocking Stage E), not reward tuning.
+    * fails both ways => latency is exonerated; look at `action_scale`, the RND weight, or accept
+      that this actuator cannot catch-step at all.
+
+    **NOT A DEPLOYABLE CONFIG.** A policy trained here has been told the robot answers faster than
+    it does, which is the exact direction that lands on the floor. It exists to answer a question.
+    """
+
+    # Fraction of the measured 26-42 ms transport baseline to keep. 0.0 is the full ablation;
+    # `PlenTrack2StandHalfLatEnvCfg` keeps half. Subclass and set this to put a third point on the
+    # dose-response curve rather than editing anything here.
+    transport_scale: float = 0.0
+
+    def __post_init__(self):
+        super().__post_init__()
+        import dataclasses
+
+        lo, hi = MG90S_PARAMS.transport_delay_range_ms
+        self.hifi = dataclasses.replace(
+            self.hifi,
+            transport_delay_range_ms=(lo * self.transport_scale, hi * self.transport_scale),
+        )
+
+
+@configclass
+class PlenTrack2StandHalfLatEnvCfg(PlenTrack2StandNoLatencyEnvCfg):
+    """Half the transport delay: 13-21 ms instead of 26-42. The third point on the curve.
+
+    The full ablation answers "is latency the wall?" -- it is, decisively (2026-08-07: survival
+    42.7 % vs 8.0 % at dv 0.50, capture-point excursion 15.0 mm vs 45.5 mm). It does NOT answer the
+    question the UART work actually needs answered, which is **how much reduction is enough**.
+
+    A halving is roughly what a DMA receive or a FIFO threshold on the Zephyr UART can be expected
+    to buy, so this is the point that says whether that engineering effort recovers most of the
+    benefit or only a sliver of it. Three points -- 0 %, 50 %, 100 % of the measured baseline --
+    turn a yes/no into a target.
+    """
+
+    transport_scale: float = 0.5
+
+
+@configclass
+class PlenTrack2StandQuarterLatEnvCfg(PlenTrack2StandNoLatencyEnvCfg):
+    """A QUARTER of the measured baseline: 6.5-10.5 ms, mid 8.5 ms. The fourth point, and the one
+    that turns the dose-response into an engineering target.
+
+    Three points exist -- 34 ms / 17 ms / 0 ms giving 8 % / 23 % / 47 % episode survival at full
+    push -- and the curve is sublinear: halving recovers about a THIRD of the benefit, so the last
+    milliseconds are worth more than the first. That shape says "keep going" but not "stop here".
+    8.5 ms locates the bend: if it already sits near the zero-latency number then the UART target is
+    ~8 ms and the remaining microseconds are not worth firmware risk; if it sits nearer the halved
+    number then only a fundamentally different transport (DMA end to end) will do.
+
+    Chosen as a quarter rather than a round 8 ms so the ratio 1 : 1/2 : 1/4 : 0 is a clean halving
+    sequence -- the same reason the half point was a half.
+
+    **NOT A DEPLOYABLE CONFIG** until the firmware actually delivers 8.5 ms. A policy told the robot
+    answers in 8 ms when it answers in 34 lands on the floor.
+    """
+
+    transport_scale: float = 0.25
+
+
+@configclass
+class PlenTrack2StandRealLatEnvCfg(PlenTrack2StandNoLatencyEnvCfg):
+    """The transport delay the robot ACTUALLY has, measured 2026-08-09. **This one IS deployable.**
+
+    The 26-42 ms baseline every Stage D run has trained against is an OVERESTIMATE, and the way it
+    was built shows why. `TRACK2_SIM2REAL` 6.6 summed:
+
+        inference 2.2-2.9 + frame age 6-12 + MCU tick 8.3-8.6 + command period 10 + PWM <=10
+
+    The last three are PHASING terms. A command waits for the next tick, and the next PWM frame, and
+    the next host step -- each contributes on average HALF its period, not a whole one. Summing them
+    at full width adds 28.5 ms where the average is 15. **Worst cases were added as if they were
+    averages.** Fourteenth instance on this project of two numbers that are not the same measurement.
+
+    Measured on the board instead, all of it host-side or from the uplink frame:
+
+        sensor path   9.15 ms  = 3.16 (imu+pot age inside the tick before the frame is built)
+                               + 0.94 (push and wire)
+                               + 5.05 (half the measured 99.0 Hz uplink period)
+        inference     2.5  ms  (2.2-2.9, unchanged from 6.6)
+        command path 10.7  ms  = 0.55 wire + 5.1 MCU wait + 5.0 PWM latch, AFTER `servo_first`
+                               (16.1 ms before it)
+        ----------------------------------------------------------------------
+        loop         22.4  ms  against the 34 ms the sim has been using
+
+    `transport_scale` 0.659 = 22.4 / 34 puts the mean where the measurement is: **17.1-27.7 ms**.
+
+    APPROXIMATION, stated rather than buried: the SHAPE is inherited by scaling the old range. Built
+    from the components the spread would be slightly wider (three near-uniform phasings sum to a
+    10-90 span of about 15.6-29.1 ms). The mean is what moves the dose-response, and scaling fixes
+    that; the shape is second order and is not worth a second knob until something depends on it.
+
+    WHY IT SHOULD HELP, and it costs no hardware work at all: the policy has been spending capacity
+    on 12 ms of delay that is not there. Against the 2026-08-07 dose-response (dv 0.50 survival
+    8.0 / 23.0 / 33.3 / 47.8 % at 34 / 17 / 8.5 / 0 ms) the measured 22.4 ms interpolates to ~18 %,
+    against the 8 % the training condition implies. Nearly twice what `servo_first`'s 5.4 ms bought.
+
+    Unlike NoLat / HalfLat / QuarterLat this is NOT an ablation -- it is the deployable condition,
+    and a policy trained here is told the truth about the robot rather than something kinder.
+    """
+
+    transport_scale: float = 0.659
+
+
+@configclass
+class PlenTrack2StandRealLatArmLockEnvCfg(PlenTrack2StandRealLatEnvCfg):
+    """The DEPLOY-EXACT condition: the measured latency AND the four arm servos held at the default
+    pose, which is how the robot will actually be run.
+
+    Why this is a real config and not an ablation. The operator's deployment plan is to hold the
+    four arm servos at a fixed angle, because the champion's arm joints read p10 = median = p90 --
+    a static trim, not a control surface -- and because the visible right-arm asymmetry then
+    disappears with no retraining. `scripts/track2_arm_lock_probe.py` measured what that costs at
+    INFERENCE time on the champion, over 4149 push events with a matched control group:
+
+        free (control)   96.6 %      <- the policy's own arms
+        default lock     96.7 %      <- the deployment plan: FREE, every dv bin within noise
+        mirror lock      92.4 %      <- both arms swung forward: ~4 points WORSE, and worst at high dv
+
+    The mirror result is the interesting one, because a URDF CoM calculation predicted the opposite
+    ordering: the champion's +735.9 mrad right-shoulder swing carries the whole-body CoM +3.00 mm
+    FORWARD out of a 7.9 mm rear bias, so on fore-aft support margin alone the mirrored pose should
+    have been best and the default pose worst by ~6 ms of divergence time. It measured backwards.
+    The margin model does not govern here -- the pushes are planar-random and the recovery is a
+    LATERAL step, so fore-aft margin is not the binding constraint. Recorded because the arithmetic
+    is seductive and someone will re-derive it.
+
+    Given the lock is free at inference, training under it is the refinement, not the fix: the
+    policy stops paying for a static trim it cannot use, and its observation of its own arm joints
+    stops disagreeing with what the arms are doing (`_get_observations` builds `joint_pos_rel` over
+    all sixteen controlled joints, arms included -- a lock that disagrees with the command feeds a
+    constant ~736 mrad lie on one channel, where the trained encoder noise is a few tens).
+
+    `arm_lock_rad` is read with `getattr` in the env, so no cfg that omits it changes meaning.
+    Order matches `ARM_JOINT_NAMES`: torso_r_shoulder, r_shoulder_rs_servo, torso_l_shoulder,
+    l_shoulder_ls_servo. All zeros = the nominal pose = arms straight down.
+    """
+
+    arm_lock_rad: tuple = (0.0, 0.0, 0.0, 0.0)
+
+
+@configclass
+class PlenTrack2StandSwapRollEnvCfg(PlenTrack2StandEnvCfg):
+    """Stage D ABLATION: the two hip rolls trade measured identities. Deploy latency, otherwise
+    identical to `PLEN-Track2-Stand-v0`.
+
+    The one experiment that can settle where the standing lean comes from, and it is cheap: warm
+    start from the Stand checkpoint, train briefly, measure `lean_y` with
+    `scripts/track2_lean_probe.py` on both. The lean is a population median over envs, so it has a
+    sign and the sign is the whole answer.
+
+    **NOT A DEPLOYABLE CONFIG.** A policy trained here has been told the robot's right hip roll is
+    the strong one. It answers a question; it does not ship.
+    """
+
+    swap_hip_roll_bench: bool = True
+
+
+@configclass
+class PlenTrack2StandRealLatSwapRollEnvCfg(PlenTrack2StandRealLatEnvCfg):
+    """The hip-roll identity swap at the MEASURED loop latency -- i.e. the champion's own condition
+    with one variable changed. Added 2026-08-10.
+
+    **Why this exists when `PlenTrack2StandSwapRollEnvCfg` already did.** The bench asymmetry was
+    ruled out for the standing lean on 2026-08-08, but that verdict was reached against the
+    UNCONSTRAINED lean (-12 deg, no `rew_lean_bias`) at the OLD latency. The lean that survives
+    today is a different object: with `rew_lean_bias = -80` active the roll stays at 0.00 deg
+    through iteration 1300 and only forms once `Curriculum/push_scale` passes ~0.93 (measured
+    2026-08-10 on the champion's own checkpoints: roll 0.00 / -0.51 / ... / -2.48 deg with the
+    RIGHT hip roll marching -72 -> -124 -> -281 mrad while the left holds at +48 -> +73). Nothing
+    has ever tested the bench asymmetry in that regime.
+
+    **The prediction, so the run cannot be read after the fact.** The right hip roll is the weak
+    lateral actuator on every measurement the bench took -- `FREQ_FIT` gain 24.2 against the left's
+    37.5 (65 %), adopted slew 4.45 rad/s against 6.06 (73 %), a 25 % wider servo deadband and more
+    gear lash -- and the policy pre-splays exactly that joint, which is what you do with an
+    actuator that cannot get where it is needed in time. If that reading is right, swapping the two
+    identities must move the pre-splay to the LEFT hip roll and FLIP the roll to about +2.5 deg.
+    If the roll stays at -2.5 deg, the cause is not the hip rolls and the search moves to the other
+    eight leg joints, whose `FREQ_FIT` entries are asymmetric too.
+
+    **Run it the way the champion was run or it answers nothing**: warm start `model_1250`, 2500
+    iterations in ONE process (the push curriculum restarts on `--resume`, and the phenomenon lives
+    at the TOP of that curriculum), seed 0, 4096 envs, `rew_lean_bias = -80`.
+
+    **NOT A DEPLOYABLE CONFIG.** A policy trained here has been told the robot's right hip roll is
+    the strong one.
+    """
+
+    swap_hip_roll_bench: bool = True
+
+
+@configclass
+class PlenTrack2StandRealLatHipRollBothLeftEnvCfg(PlenTrack2StandRealLatEnvCfg):
+    """Both hip rolls given the LEFT (strong) actuator's measured identity. Added 2026-08-10.
+
+    The symmetric arm the swap cannot provide. A swap moves both joints at once, so
+    `RealLat` vs `RealLat-SwapRoll` alone cannot separate "the handedness matters" from "any change
+    to the pair matters". With `both_left` and `both_right` the four tasks form a dose-response in
+    ONE quantity -- how good the pair of lateral actuators is -- and the ordering is the result:
+
+        both_right (weak pair)  <  SwapRoll  <  RealLat (as measured)  <  both_left (strong pair)
+
+    would say the stance is protecting against the weak RIGHT hip roll, and would hand the hardware
+    side a concrete cheap action: replace or re-tune that one servo.
+
+    **NOT DEPLOYABLE.** It describes the right hip roll as hardware the robot does not have.
+    """
+
+    hip_roll_bench_mode: str = "both_left"
+
+
+@configclass
+class PlenTrack2StandRealLatHipRollBothRightEnvCfg(PlenTrack2StandRealLatEnvCfg):
+    """Both hip rolls given the RIGHT (weak) actuator's measured identity -- the other end of the
+    dose-response described in `PlenTrack2StandRealLatHipRollBothLeftEnvCfg`. NOT DEPLOYABLE."""
+
+    hip_roll_bench_mode: str = "both_right"
+
+
+@configclass
 class PlenTrack2TerrainEnvCfg(PlenTrack2EnvCfg):
     """T2-P3/P4 terrain env (slopes 5deg-15deg, rough ground, friction/material variety -- D7-D10).
 
@@ -472,3 +981,50 @@ class PlenTrack2StudentFTEnvCfg(PlenTrack2EnvCfg):
         raise NotImplementedError(
             "PLEN-Track2-StudentFT-v0 lands in T2-P7 -- see TRACK2_PLAN.md (D13)."
         )
+
+
+@configclass
+class PlenTrack3StandNoPotEnvCfg(PlenTrack2StandRealLatEnvCfg):
+    """TRACK 3: stand at the MEASURED latency with NO potentiometer feedback at all.
+
+    Identical to `PlenTrack2StandRealLatEnvCfg` -- same rewards, same curriculum, same hi-fi
+    actuator, same measured 17.1-27.7 ms transport -- except that the actor's two 16-wide joint
+    blocks are gone. Observation 72 -> 40, state 132 -> 100. The critic keeps its noiseless
+    privileged joint copy, so this is asymmetric actor-critic, not a blinded critic.
+
+    WHAT THE ACTOR STILL SEES (40):
+
+        commands            3
+        torso accel         3      torso gyro 3      projected gravity 3
+        last action        16      <- already the open-loop joint estimate, for free
+        l_foot accel        3      l_foot gyro 3
+        r_foot accel        3      r_foot gyro 3
+
+    WHY. On the real robot the wiper tap is the dominant defect. It is what makes the servos slam
+    under a constant command (the operator's 10-vs-6 control: the four arms and both hip yaws have
+    no tap and do not shake); the readings glitch 4-7 deg inside 9 ms, faster than the joint can
+    move; a broken wiper wire disqualified every standing measurement before 2026-08-11; and the
+    disturbance scales with how long the multiplexer dwells on the wiper, which is a property of
+    measuring at all. A policy that never had those 32 inputs is immune to the lot, and the taps
+    could come off the robot.
+
+    It also addresses the gap that nothing else explains. `logs/stages/2026-08-21_combined_defect_probe`
+    ran all four measured defects simultaneously and the champion still survived 99.4 % at low push,
+    while the real robot falls hands-off in under 5 seconds. Whatever the sim is missing, 32 of the
+    policy's 72 inputs are the part of the observation this project has the least confidence in.
+
+    THE HONEST PRIOR IS AGAINST IT. Track 1's `no_encoder_ablation.py` (2026-07-24) swapped measured
+    joint state for the command chain on a trained WALKING policy and it collapsed -- it walked
+    backwards and fell ~150x more. That is an out-of-distribution result about one policy, not proof
+    the task is unsolvable without the inputs, and training from scratch without them has never been
+    tried. Standing also leans on the IMUs much harder than walking does.
+
+    NOT COMPARABLE TO THE CHAMPION. `model_3749` was fine-tuned from `model_1250`; this cannot be
+    (the widths differ), so it trains from scratch and must be judged against a from-scratch control
+    on `PLEN-Track2-Stand-RealLat-v0` with the same seed and the same iteration count. Comparing it
+    to the champion measures the warm start, not the observation.
+    """
+
+    drop_joint_obs: bool = True
+    observation_space = 40
+    state_space = 100
