@@ -45,6 +45,13 @@ parser.add_argument("--pin_scale", type=float, default=-1.0,
                     help="push curriculum scale to pin at. <0 derives it from the checkpoint's "
                          "iteration, which is what the group probes do. Set it EXPLICITLY and "
                          "identically when comparing checkpoints from different runs.")
+parser.add_argument("--friction", type=float, nargs=2, default=None, metavar=("STATIC", "DYNAMIC"),
+                    help="PIN the ground friction instead of randomising it over the training "
+                         "range (static 0.4-1.0, dynamic 0.3-0.9). PETG soles on a typical floor "
+                         "measure roughly 0.3-0.45 static, i.e. AT OR BELOW the bottom of what the "
+                         "policy ever trained on -- a distribution violation, not a hard sample. "
+                         "Pinning both to a single value removes the randomisation entirely, so "
+                         "the number this produces is survival at exactly that friction.")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 
@@ -91,6 +98,19 @@ def main() -> int:
     cfg.seed = args_cli.seed
     cfg.push_curriculum_start = scale
     cfg.push_curriculum_iters = _PIN_ITERS
+
+    if args_cli.friction is not None:
+        st, dy = float(args_cli.friction[0]), float(args_cli.friction[1])
+        was_s = tuple(cfg.events.physics_material.params["static_friction_range"])
+        was_d = tuple(cfg.events.physics_material.params["dynamic_friction_range"])
+        cfg.events.physics_material.params["static_friction_range"] = (st, st)
+        cfg.events.physics_material.params["dynamic_friction_range"] = (dy, dy)
+        print(f"[SURV] *** FRICTION PINNED: static {was_s[0]}-{was_s[1]} -> {st}, "
+              f"dynamic {was_d[0]}-{was_d[1]} -> {dy} ***")
+        if st < was_s[0] or dy < was_d[0]:
+            print("[SURV] *** this is BELOW the trained range. The policy never saw ground this "
+                  "slippery, so a survival drop here is a distribution violation, not a "
+                  "difficulty setting. ***")
 
     agent_cfg = PPORunnerCfg()
     env = gym.make(args_cli.task, cfg=cfg)

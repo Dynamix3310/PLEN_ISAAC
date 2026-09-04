@@ -144,6 +144,14 @@ def main():
     ap.add_argument("--ovs", type=int, default=0, choices=(0, 1),
                     help="0 = stop scanning the pots entirely (needs the potScanOn firmware, and is "
                          "only safe for a policy with no joint inputs); 1 = scan as usual")
+    ap.add_argument("--prepose", type=float, default=0.0,
+                    help="seconds to hold the DEFAULT POSE under power before releasing into the "
+                         "policy. Lets the robot stand itself up instead of being hand-posed while "
+                         "limp, which is what put trial g2 at 18.5 deg and past the gate")
+    ap.add_argument("--trackrec", type=float, default=0.0,
+                    help="also record command-vs-measurement for this many seconds from the "
+                         "moment the policy takes over. Needs ovs>=1. Read it back with "
+                         "GET /api/trackrec after the trial")
     ap.add_argument("--watch", action="store_true", help="print live tilt and exit on Ctrl-C")
     ap.add_argument("--trace",
                     default="/home/dynamix/ws/PLEN_ISAAC/logs/stages/track3_handsoff_trace.jsonl")
@@ -160,9 +168,60 @@ def main():
             print()
         return 0
 
+    # --trackrec needs the wiper scan ON, and --ovs defaults to 0 because standing wants it OFF.
+    # Left silent, the combination records ten frozen columns and scores gain 0.000 on every tapped
+    # joint -- which reads as a total actuator failure rather than as a missing input. It did
+    # exactly that once. Refuse instead.
+    if a.trackrec > 0 and a.ovs == 0:
+        print("!! --trackrec %.0f with --ovs 0: the scan would be OFF and potPos frozen, so every"
+              % a.trackrec)
+        print("   measured column reads a constant and gain scores 0.000. Pass --ovs 1.")
+        print("   (The timing itself would still be valid, but ovs=1 shakes ~3.5x more, so the")
+        print("    seconds are NOT comparable with the ovs=0 trials.)")
+        return 1
+
     print("== pre-flight ==")
     if not preflight(a.ovs):
         return 1
+
+    preposed = False
+    if a.prepose > 0:
+        # Let the ROBOT stand itself up. Hand-posing a limp machine is what put one trial at
+        # 18.5 deg, past the gate, with the operator's hands the only thing that had ever held it
+        # square. holdpose energises the servos at the default pose WITHOUT running the policy;
+        # the targets probe is what feeds the MCU watchdog meanwhile, which is why main.py refuses
+        # holdpose without it.
+        print()
+        print("== pre-pose ==  driving to the default pose, holding %.1f s" % a.prepose)
+        print("   HANDS OFF ALREADY -- the servos are about to take the weight")
+        r = call("/api/noopprobe?on=1&m=targets&hz=100", method="POST")
+        if not r.get("on"):
+            print("!! could not start the targets probe: %s" % r)
+            return 1
+        r = call("/api/holdpose", method="POST")
+        if not r.get("outputs"):
+            call("/api/noopprobe?on=0", method="POST")
+            print("!! holdpose did not enable the outputs: %s" % r)
+            return 1
+        # Print the tilt while it holds, so the pose can be straightened against the number that
+        # the gate will actually judge -- rather than finding out afterwards that it was 30 deg.
+        # Holding a pose keeps the LEGS right; it does not stand a leaning body up, so this is the
+        # window in which the robot has to be set square.
+        t_end = time.time() + a.prepose
+        while True:
+            left = t_end - time.time()
+            if left <= 0:
+                break
+            tl, mg = torso_tilt()
+            if left <= 2.0:
+                print("   %4.1f s left  tilt %5.1f deg   <-- HANDS OFF NOW" % (left, tl),
+                      flush=True)
+            else:
+                print("   %4.1f s left  tilt %5.1f deg   %s"
+                      % (left, tl, "ok" if tl <= a.start_deg else "TOO FAR -- straighten it"),
+                      flush=True)
+            time.sleep(0.5)
+        preposed = True
 
     t0_tilt, mag = torso_tilt()
     print("  torso tilt right now: %.1f deg  (|g| %.2f)" % (t0_tilt, mag))
@@ -174,13 +233,23 @@ def main():
               % (t0_tilt, a.start_deg))
         print("   and the trial would measure the lean, not the policy. Stand it up straighter.")
         print("   `--watch` shows live tilt; upright on this robot reads about 8-10 deg.")
+        if preposed:
+            call("/api/noopprobe?on=0", method="POST")
         return 1
 
     print()
-    print("== HANDS OFF NOW ==  starting the control loop in 5 s; do not touch the robot")
-    for i in range(5, 0, -1):
-        print("   %d..." % i, flush=True)
-        time.sleep(1.0)
+    if preposed:
+        # The probe and the control loop both write t10_targets, so the probe must stop before the
+        # loop starts -- and nothing feeds the watchdog in between, which cuts OE after 50 ms. Both
+        # calls are issued from here, back to back, so the gap is one HTTP round trip rather than a
+        # human's reaction time.
+        print("== RELEASING INTO THE POLICY ==")
+        call("/api/noopprobe?on=0", method="POST")
+    else:
+        print("== HANDS OFF NOW ==  starting the control loop in 5 s; do not touch the robot")
+        for i in range(5, 0, -1):
+            print("   %d..." % i, flush=True)
+            time.sleep(1.0)
 
     r = call("/api/start", method="POST")
     t0 = time.time()
@@ -188,6 +257,18 @@ def main():
         print("!! start failed: %s" % r)
         return 1
     print("   loop running, clock started")
+
+    if a.trackrec > 0:
+        # Record command-vs-measurement DURING the fall. The hung capture measured the actuator
+        # unloaded, which is its best case; the swing foot fails while the legs carry body weight,
+        # and this is the only condition where that is true. Armed after the loop starts so the
+        # window covers the run itself, and it needs the pot scan on (ovs>=1) or every measured
+        # column is frozen.
+        try:
+            _tr = call("/api/trackrec?secs=%.1f" % a.trackrec, method="POST")
+            print("   trackrec armed: %.0f s, budget %s rows" % (a.trackrec, _tr.get("budget")))
+        except Exception as exc:
+            print("   trackrec arm FAILED (%s) -- the timing is still valid" % exc)
 
     period = 1.0 / a.hz
     past_since = None
