@@ -617,7 +617,7 @@ of the design.
 | `r_ang = exp(−50·(ω_z − ω_cmd)²)`, w 1.0 | keep |
 | base posture `g²_xy`, w −5.0 | keep — the core upright term |
 | feet air time `T_air`, w 1.0 | **drop** — a 0.12 s catch-step scores *negative* against a 0.2 s threshold |
-| foot lift `z_swing` | **re-target** — the walking version keys on a gait phase that no longer exists |
+| foot lift `z_swing` | **not re-targeted** (2026-08-06) — Stage A already deleted `feet_clearance` outright, so there is nothing to re-target and this would be a NEW term. A standing robot should not lift its feet; `r_cp` already pays for PLANTING a foot outward, which requires lifting it; and a lift bonus is a second, farmable carrot of the shape v2 died on. Reconsider only if Stage D shows a foot dragging — and then gate it on actual contact, never on a phase |
 | action rate `(a_t − a_{t−1})²` | keep — hardware protection, explicitly for gear/heat survival |
 | action smoothness `(a_t − 2a_{t−1} + a_{t−2})²` | keep |
 
@@ -635,8 +635,18 @@ S     = convex hull of the feet CURRENTLY IN CONTACT
 r_cp  = -k * dist(xi, S)                          (dense; no window, no deadzone)
 ```
 
-CoM must be the mass-weighted `body_pos_w`, **not** `root_pos_w` — at a 2.4 cm target the base is a
-first-order error.
+CoM must be the mass-weighted **`body_com_pos_w`**, not `root_pos_w` — at a 2.4 cm target the base
+is a first-order error. **Corrected 2026-08-06:** this used to say `body_pos_w`, which in this
+IsaacLab is an alias for `body_link_pos_w`, the link FRAME ORIGIN — every link's own centre of mass
+is offset from it, so mass-weighting link origins is not the CoM either. Measured, base and CoM are
+**17.0 mm** apart. Velocity needs no correction: `body_lin_vel_w` is already `body_com_lin_vel_w`.
+
+**`S` has AREA.** Using the two foot origins as points makes it a zero-width segment and discards
+the sole's own 41 × 63 mm, i.e. ±31.4 mm of lateral support — the same order of error, on the same
+target. Each contacting foot contributes its four sole corners. The two sole boxes are **mirrored in
+their own link frames** (`l_foot` x = +9.25 mm, `r_foot` x = −9.25 mm, because the two ankle joints
+hand their child link different frame conventions); one shared constant is an 18.5 mm error on the
+right foot.
 
 Three properties, each aimed at a specific past failure:
 
@@ -654,12 +664,26 @@ It was effectively substituted for by the imitation reward; with that gone it ca
 load alone. Treat its weight as a **Stage D experiment axis** — but change it *alone*, never alongside
 a reward-set change.
 
-### Gate
+### Gate — DONE 2026-08-06, `scripts/track2_capture_point_gate.py`, 35/35
 
-Every purged term's episode sum is exactly 0 over a 200-step rollout. Then, **before anything else**,
-the anti-farming check: write a synthetic lateral root velocity and verify `dist(ξ, S)` is finite,
-grows monotonically with the injected velocity, and is **unchanged when a foot is lifted without being
-replanted**. This is the cheapest possible way to avoid repeating v2.
+```bash
+python -u scripts/track2_capture_point_gate.py                        # 28 checks, seconds, no Isaac
+python -u scripts/track2_capture_point_gate.py --isaac --num_envs 64  # 35 checks
+```
+
+Every purged term's episode sum is exactly 0 over a 200-step rollout, and **before anything else**
+the anti-farming check on synthetic input: `dist(ξ, S)` finite, monotone in the injected velocity,
+and **unchanged when a foot is lifted without being replanted** — 21 airborne placements out to
+30 cm, spread `0.000e+00 m`; planting the same foot pays 40.7 mm. That is v2's failure mode
+reproduced and priced at exactly zero.
+
+`capture_point.py` has **no Isaac imports**, which is why the argument is checked by construction
+rather than inferred from a training curve. Monotonicity is structural: `ξ` is affine in the injected
+velocity, so the support-function gaps are affine and their max is convex.
+
+The gate also **re-derives the sole geometry from `plen_real.urdf`** — the same bargain `bench_sysid`
+has with the bench report — and **measures `h` at the standing pose**, which is what corrected the
+Stage D budget below.
 
 ---
 
@@ -672,28 +696,84 @@ task. 4096 envs, from scratch, `entropy_coef` 0.00075.
 never exceed the maximum trained dv** — that is exactly the mistake the broken counter caused, and
 repeating it would waste a fifth run.
 
-**Actuation budget — the thin margin to watch.** Against the LIPM divergence constant 1/ω = 120 ms:
+**Actuation budget — REWRITTEN 2026-08-06 against measured numbers. dv is the wrong knob.**
 
-| dv | capture pt | Δθ | travel @6.0 rad/s | + dead time 65 ms | + transport 30 ms |
-|---|---|---|---|---|---|
-| 0.10 | 1.20 cm | 0.114 | 19 ms | 84 | 114 |
-| 0.20 | 2.40 cm | 0.229 | 38 ms | 103 | **133** |
-| 0.30 | 3.61 cm | 0.348 | 58 ms | 123 | **153** |
+Reproduce the whole table with `python -u scripts/track2_capture_point_gate.py --isaac`, which
+prints it from `bench_sysid` and measures `h` itself.
 
-And `r_hip_r_thigh` — 91.0 ms dead time, 4.45 rad/s, the **worst joint in the whole set** — is one of
-the two the catch-step needs. If Stage D stalls, look here first. **Redefining the target for the
-achievable dv band is a legitimate outcome**, not a failure.
+`h` is the **CoM** height, measured at the standing pose: **0.1450 m**. (`base_height_target = 0.16`
+is the BASE, and the base sits 17.0 mm above the CoM — using it gives 1/ω = 128 ms, which is wrong.)
+So ω = 8.225 rad/s and **1/ω = 121.6 ms**. Deploy transport is 34 ms.
+
+| dv | capture pt | Δθ | `l_hip_l_thigh` t90 + transport | `r_hip_r_thigh` t90 + transport |
+|---|---|---|---|---|
+| 0.10 | 1.22 cm | 5.2° | 91.0 + 34 = **125.0 ms** | 101.5 + 34 = **135.5 ms** |
+| 0.20 | 2.43 cm | 10.5° | **125.0 ms** | **135.5 ms** |
+| 0.30 | 3.65 cm | 15.9° | **125.0 ms** | **135.5 ms** |
+
+`STEP_T90_BY_AMP_MS` is command-instant to 90 % of travel and **already contains the dead time**, so
+this is ONE measured number rather than two composed ones. Do **not** compose `Δθ/cap + dead +
+transport` instead: the only cap available is `LARGE_AMP_SPEED_RAD_S`, measured at 60–90° where a cap
+binds, and these steps are 5–16° where it does not. `bench_sysid` says so itself — *"a cap should be
+fitted where a cap BINDS, not averaged with amplitudes where it never does."* Composing it that way
+is what produced this table's previous version, and a "dv 0.2 costs 133 ms" verdict.
+
+**The t90 column does not move between dv 0.10 and dv 0.30.** All three steps are ≤16°, so all land
+in the same 15° cell. The budget is a fixed **125.0 ms latency floor** against 121.6 ms, and
+shrinking dv buys none of it back. What moves it is **latency**: transport (the UART downlink tail,
+already blocking Stage E) and the servo's own dead time. Redefining the target for a smaller dv band
+does not help — there is no dv band where this closes.
+
+Two qualifications, both printed by the gate:
+
+* **1/ω is a divergence time constant, not a cliff.** Overrunning it means the step must be bigger,
+  not that the robot has fallen. Read "OVER" as "the one-time-constant reading does not fit".
+* **The sub-15° rows are extrapolated** — the bench never stepped below 15°, so those t90 values are
+  an upper bound of unknown tightness. A **sub-15° step sweep** is the cheap measurement that would
+  settle whether the floor is flat all the way down. One amplitude, no new rig.
+
+`r_hip_r_thigh` is still the joint to watch, but with its Stage B numbers: **37.5 ms fitted pure
+delay** and 7.35 rad/s at 60°, not the 91.0 ms / 4.45 rad/s this table used to quote.
 
 ### Acceptance
 
+**REVISED 2026-08-07 — the dv in this table was wrong and the criterion asked for a non-optimal
+behaviour.** At dv 0.2 the capture point stays inside the support polygon (measured half-width
+46.7 mm against a 24 mm excursion), so `dist(ξ, S)` is identically 0 and standing firm is CORRECT;
+demanding a 24 mm step there is demanding a worse policy. **A step is only required above
+`dv_stand` = 0.409 m/s**, and only reachable below `dv_step` ≈ 0.56. Acceptance must be stated at a
+dv inside that window — `velocity_range` is now ±0.50 for exactly this reason. `lateral_step_m` has
+still never been measured on any checkpoint; do that before closing Stage D.
+
 | metric | pass |
 |---|---|
-| `lateral_step_m` | ≥ **0.024 m** at dv 0.2 — the capture point dv/ω, not a convenient number |
+| `lateral_step_m` | ≥ the ξ excursion **for a dv inside 0.41–0.56**, not at dv 0.2 |
 | `foot − CoM` lateral at plant | ≥ the ξ offset for that dv. **The probe currently reports `foot − base`, a different quantity** (`track2_push_recovery_probe.py:98-104`) — report both frames |
 | time from impulse to swing-foot plant | ≤ the budget above |
 | `sat frac` on both hip rolls during recovery | ≤ 0.5 — back at 1.0 means a *new* wall |
 | survival | re-baselined, reported **with survivor counts** (an average over 5 of 64 is weak evidence and must look weak) |
 | **GUI** | operator verdict, verbatim into `TRACK2_LOG.md`. The only test that counts |
+
+**MEASURED 2026-08-07, and two of those rows are asking the wrong question.**
+`scripts/track2_step_timing.py` produced the first `lateral_step_m` this project has ever had, on all
+three latency variants, binned by planar |dv| and time-aligned to the impulse. In the 0.409–0.56
+band: **14.0 / 16.0 / 19.8 mm** of step and a plant at **160 / 140 / 130 ms** for 34 / 17 / 0 ms of
+transport, with hip-roll `sat frac` 0.00 everywhere. Full table in `TRACK2_LOG.md`.
+
+* **Row 1 compares two origins.** The step is measured from where the foot started; the ξ excursion
+  is measured from the CoM, and the support polygon already reaches 47–63 mm from the CoM *before*
+  the step. A step shorter than the excursion can still recapture ξ, so `lateral_step_m ≥ excursion`
+  is stricter than the physics. Use **`dist(ξ, S)`** — the quantity the reward optimises — or the
+  signed **support-edge-minus-ξ margin at the plant**, both of which the script reports.
+* **Row 3 is not survivable-vs-fatal.** At zero transport the plant lands at 130 ms against that
+  variant's own 91.0 ms floor — 43 % over — and the policy still survives 94 % of one-second push
+  windows. `1/ω` is a divergence time constant, and this table's own text says so.
+* **Read `dist(ξ, S)` recapture with care**: "100 % of survivors got ξ back inside" is nearly
+  tautological, because an env that does not recapture ξ falls and falling ends the event. The
+  informative parts are the peak excursion and the comparison across variants.
+* **Survival must say which survival.** The step-timing script reports survival PER 1-SECOND WINDOW
+  AFTER ONE PUSH (63 / 92 / 94 %); the training logs report it per EPISODE over many pushes
+  (8 / 23 / 47 %). Not the same measurement.
 
 ---
 
@@ -728,6 +808,44 @@ The push is uninstrumented — there is no way to measure dv on the robot — so
 is qualitative: the operator's eye.** Record on the floor what has never been measured: friction
 behaviour, foot contact, and a fresh in-loop `/api/obsrec` capture (the existing one is hung-up only,
 and torso gyro z was *wider* on the robot than in sim precisely because a hung robot can spin freely).
+
+### DECISION RECORD — 2026-09-04: first ground contact happened, out of the prescribed order
+
+**Ground contact was taken with prerequisite 1 (UART soak ≤ 50 ms) UNMET, deliberately.** During a
+264 s continuous run `max_cmd_gap_ms` climbed 71 → 100 against the 150 ms watchdog with
+**`watchdog_trips` 0 and `overruns` 7**. The tail is still unfixed and still on the list, but it did
+not block ground contact, and holding the robot off the floor for it would have cost the finding
+below. Prerequisites 2, 3 and 5 also remain unmet.
+
+The policy on the robot was **Track 3 (no potentiometer input), not the Track 2 champion**, with the
+potentiometer scan switched off entirely (`ovs=0`, new `potScanOn` firmware flag).
+
+```
+hands-off time-to-fall, four valid trials   0.40 / 4.41 / 7.09 / 9.43 s, median 5.75 s
+Track 2 champion, same metric               under 5 s, eyes-verified as driven
+=> a tie on the robot, and a tie in simulation as well (99.3/99.0 vs 97.7/99.5, and the
+   between-arm gap is smaller than the control's own seed-to-seed spread)
+```
+
+**Operator's verdict, which is the acceptance criterion this stage names:**
+
+> 在模擬中跨步時機器人會有一段時間是懸空的,但目前實體機器人是沒看到這事發生,雙腳基本上都是地上。
+> 確實有左右腳輪流嘗試往前 or 往後跨步,但馬達速度很快,很像在溜冰時為了不跌倒快速左右腳輪替前後,
+> 但終究會跌倒。也有可能是腳底材質是 PETG,沒有足夠的摩擦力給他支撐。
+
+**The swing foot never clears the ground.** Two symptoms with two different causes — a foot that will
+not lift is an actuator problem, a foot that slides is a friction problem, and no floor is slippery
+enough to prevent a lift. Full treatment in `TRACK2_SIM2REAL.md` §1c.
+
+**Still not done, and now the first job of the next session:** the in-loop `/api/obsrec` capture this
+stage asks for. Take it as **commanded joint angle against potentiometer-measured angle**, and compute
+lag and steady-state error — that is the direct test of whether the swing joints can keep up. It needs
+`ovs=1`, which is safe here because Track 3's observation contains no joint block, so scanning changes
+nothing the policy sees. Friction behaviour is likewise still unmeasured; sim randomises ground
+friction over static 0.4–1.0 / dynamic 0.3–0.9 while PETG on a typical floor is roughly 0.3–0.45.
+
+Evidence: `logs/stages/2026-09-04_track3_first_standing/`,
+`logs/stages/2026-09-04_potscan_off_ab/`. Journal: `TRACK2_LOG.md`, 2026-08-21 → 2026-09-04.
 
 ---
 
@@ -767,7 +885,10 @@ with `max_cmd_gap_ms` never above 50.
 
 ## Reference data — measured on the robot, for comparison during retraining
 
-All hung up; the robot has never been on the ground. Full detail in
+All hung up. **The robot HAS been on the ground since 2026-09-04 (see the Stage E decision record),
+but no reference capture was taken there yet** — the ground-truth numbers below are still hung-up
+only, and the first job next session is the in-loop command-vs-measured capture on the floor.
+Full detail in
 `docs/track2/archive/TRACK2_SIM2REAL.md` §6.
 
 **Control loop budget (walking):** policy 99 steps/s · ONNX inference 2.2–2.9 ms · sensor frame age
