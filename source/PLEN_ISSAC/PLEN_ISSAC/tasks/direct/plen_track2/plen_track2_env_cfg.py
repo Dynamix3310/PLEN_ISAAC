@@ -34,7 +34,7 @@ from isaaclab.utils import configclass
 from ..plen_issac.actuators import Mg90sProxyCfg
 from . import mdp as plen_mdp
 from .actuators_hifi import MG90S_PARAMS, Mg90sHiFiCfg
-from .assets_track2 import PLEN_CFG, PLEN_CFG_HIFI
+from .assets_track2 import PLEN_CFG, PLEN_CFG_HIFI, PLEN_M_CFG_HIFI
 
 # -- The 16-DOF action order, FROZEN for the life of Track 2 (it is the deploy contract that goes
 # into the Stage E deploy contract v3). action[0:12] = legs, exactly the main line's order;
@@ -1028,3 +1028,67 @@ class PlenTrack3StandNoPotEnvCfg(PlenTrack2StandRealLatEnvCfg):
     drop_joint_obs: bool = True
     observation_space = 40
     state_space = 100
+
+
+@configclass
+class PlenTrack3StandMassEnvCfg(PlenTrack3StandNoPotEnvCfg):
+    """TRACK 3 on the MASS-CORRECTED robot (2026-09-05).
+
+    Same task, same rewards, same observation as `PlenTrack3StandNoPotEnvCfg`. Two changes:
+
+    1. THE ROBOT WEIGHS WHAT THE REAL ONE WEIGHS. The old URDF is 356 g against a scale reading of
+       800 g: it models 10 of 18 servos and none of the electronics, wiring or fasteners. The
+       corrected description adds the 8 leg servos, raises the modelled servos 13.6 -> 15 g, puts
+       the rear stack (UNO Q, perfboard, DC-DC) on the battery link, PCA9685 + multiplexer + the
+       74 g counterweight on the chest face, and spreads wiring/fasteners over every link. Whole
+       body 356 -> 800 g; ONE LEG 39.4 -> 115.8 g, i.e. 2.94x, so for the same torque the leg
+       accelerates at 34 % of what the old model gave. That is the leading candidate for why the
+       real robot's swing foot never clears the ground while the simulated one's does.
+
+    2. `com_displacement` NOW MEANS WHAT IT SAYS, AND COVERS THE PLACEMENT UNCERTAINTY.
+       The event previously targeted the single `torso` body, which carries 17.5 % of the mass, so
+       `com_range` was never in whole-body millimetres -- the "COM back 2 cm" sweep of 2026-09-04
+       was really moving the robot's centre of mass about 4 mm. Targeting `torso` + `battery`
+       raises the share to 43.1 %, with a measured gain of 0.431 mm of whole-body CoM per mm of
+       range and NO cross-axis coupling (both frames are world-aligned).
+
+       Targeting every body would give 0.493 but couples 0.192 mm of LATERAL shift into a purely
+       fore-aft request, because several link frames -- the feet notably -- are rotated. Rejected
+       for that reason.
+
+       The range is set to +-8 mm of whole-body fore-aft (0.0186 x 0.431), which spans the whole
+       uncertainty in where the rear electronics stack sits: the operator measured it as extending
+       about 25 mm behind the battery, and across every plausible board mass that puts the CoM
+       between -8.2 and -12.1 mm. Randomising over the band removes the need to weigh the boards.
+       Lateral and vertical are +-5 mm of whole body.
+
+    NOT COMPARABLE TO ANYTHING TRAINED BEFORE. Different robot. Judge it against its own
+    from-scratch control at the same seed and iteration count, and re-establish the baselines --
+    the 80.1 % / 62.5 % survival figures belong to the 356 g robot.
+    """
+
+    robot_cfg: ArticulationCfg = PLEN_M_CFG_HIFI.replace(prim_path="/World/envs/env_.*/Robot")
+
+    # whole-body millimetres divided by 0.431, the measured gain for the torso+battery pair
+    com_range_x: tuple[float, float] = (-0.0186, 0.0186)   # +-8 mm whole body
+    com_range_yz: tuple[float, float] = (-0.0116, 0.0116)  # +-5 mm whole body
+
+    # 3. THE MASS RANDOMISATION IS NOW SYMMETRIC. `add_base_mass` adds U(0, +100 g) to the torso
+    #    in every task above. On the 356 g description that read as "we do not know what this robot
+    #    weighs", which was true. It is no longer: the robot has been weighed at 800 g, so a
+    #    one-sided draw is a systematic +50 g bias on top of a measured number. U(-50, +50) says
+    #    the right thing instead -- the 236 g electronics figure is a subtraction, not a weighing,
+    #    and +-50 g is about how wrong it could be.
+    base_mass_range: tuple[float, float] = (-0.05, 0.05)
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.events.com_displacement.params["asset_cfg"] = SceneEntityCfg(
+            "robot", body_names=["torso", "battery"]
+        )
+        self.events.com_displacement.params["com_range"] = {
+            "x": self.com_range_x,
+            "y": self.com_range_yz,
+            "z": self.com_range_yz,
+        }
+        self.events.add_base_mass.params["mass_distribution_params"] = self.base_mass_range

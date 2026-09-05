@@ -940,3 +940,172 @@ is ever moved.
   frequency as a cause of the twitch (it is the policy's own output); the `rail` telemetry field
   (harness crosstalk).
 - Do not run two Isaac apps. Do not commit or push.
+
+### DECISION RECORD — 2026-09-04 evening: the acceptance metric was measuring the wrong thing
+
+**`push_recovery_window_steps = 25` means every "survival %" this plan has quoted is
+"did not fall within 0.25 s of a push", not "stood".** A robot that takes a shove, holds a quarter
+second and topples two seconds later scored that push as survived. `n` in those tables counts push
+events, not episodes.
+
+Found by the operator watching the GUI ("我看 GUI 他常常跌倒啊"), not by any number — the third
+time this project has been rescued that way, and the reason the rule in Stage 0 says the GUI and
+the operator's eyes outrank every scalar.
+
+**What this invalidates, and what it does not:**
+
+* **Invalid:** any statement of the sim2real gap built on "sim survives 99 %" against the robot's
+  hands-off seconds. The two are not the same measurement.
+* **Invalid:** the 2026-09-04 friction sweep's conclusion. Its three conditions (trained
+  randomisation, PETG 0.45/0.40, PETG 0.30/0.25) all read 99.2-99.5 % ALL and 100.0 % at
+  `dv<=0.28`, but that is evidence the metric cannot see friction, not evidence friction is
+  irrelevant.
+* **Still valid:** every A/B in this plan that compared two arms *under the same metric*. A rank
+  ordering between two policies measured the same way survives the metric being narrow. What does
+  not survive is reading any of those percentages as "how long it stands".
+
+**The metric is not being replaced, it is being supplemented.** Push-survival at 25 steps is a fine
+question ("does a shove knock it straight over") and every historical comparison used it
+consistently. Two additions:
+
+* `scripts/track2_standtime.py` — no pushes at all, run to termination, report the distribution of
+  seconds-to-fall. This is the number that belongs beside the robot's hands-off trials, and it had
+  never been measured.
+* `track2_survival_probe.py --window N` — the same push survival with a longer verdict window.
+  `--window 300` is a 3 s verdict. **Numbers at different windows are not comparable**; the script
+  says so when the window is overridden.
+
+**Reference data, robot, 2026-09-04**, valid hands-off trials at `ovs=0`, no disturbance,
+`cmd_gaps_over_wd = 0`:
+
+```
+0.40  1.41  1.59  1.91  2.77  4.41  7.09  9.43  10.02      median 2.77 s
+```
+
+Two properties of that list are themselves unexplained and should not be smoothed over: it spans
+**25x**, and the trials that started straightest fell fastest. Simulation shows no comparable
+variance, which means there is a randomness source in the real machine that is not modelled.
+
+### DECISION RECORD — 2026-09-04 evening: Stage E's actuator-fidelity question is CLOSED
+
+Stage B left this open in `actuators_hifi.py`: the sim applies the right stall torque, so either it
+never demands enough torque to notice, or something other than stall torque limits the real machine.
+Stage B could only measure top speed on a single large sweep (96 % of no-load) and could not
+separate the two.
+
+Measured on 2026-09-04 with one analysis on both sides — command angle against achieved angle at
+100 Hz, scored by the same code:
+
+```
+                        gain (achieved / commanded)      lag
+robot, hung, unloaded   0.744 and 0.795                  100 ms
+robot, standing, loaded 0.684                            110 ms
+sim,   standing, loaded 0.501                            100 ms
+```
+
+**Like for like, the simulation's actuator is the more pessimistic one and the lag matches.** No
+retrain is justified on actuator fidelity, and Stage E should not queue one. The tooling
+(`deploy/track3_trackrec_patch.py`, `deploy/track3_track_capture.py`,
+`scripts/track2_track_sim.py`) is committed and re-runnable when the hardware changes.
+
+Also closed: the "swing foot never clears the ground" gap that
+`TRACK2_SIM2REAL.md` §1c named as highest priority on the morning of the same day. Measured over
+1920 robot-seconds, the sim's own Stand policy lifts a foot a **median of 1.2 mm for 55 ms** and
+clears 10 mm on 6.9 % of lift-offs. It does not take visible airborne steps either, so the robot
+keeping both feet down is not a deviation. §1c is marked RETRACTED.
+
+**Prerequisite still unmet, unchanged from the morning record:** the UART soak is not at
+<= 50 ms; `max_cmd_gap_ms` reached 102 ms during a capture (self-inflicted, since fixed) and 90 ms
+during the record 10.02 s trial, against a 150 ms watchdog.
+
+
+
+### DECISION RECORD — 2026-09-05: COM offset is the first modelled cause of a hands-off fall
+
+Two measurements settle the shape of the gap that the 2026-09-04 metric correction re-opened.
+
+**Reference, default conditions, no pushes at all** (`track2_standtime.py`): 512 envs x 60 s =
+30720 robot-seconds, **0 falls**, all 1536 episodes reached the 20 s cap. The sim does not fall on
+its own. The robot's median hands-off trial is 2.77 s. That is the gap, stated in comparable units
+for the first time.
+
+**Window sensitivity, same policy and conditions:** ALL 99.2 % at a 0.25 s verdict window versus
+**80.1 % at 3 s**. Direct empirical confirmation that the historical percentages measured
+push-rejection, not standing.
+
+**COM sweep at a 3 s window, with the forward direction as the control:**
+
+```
+判定窗一律 3 秒（--window 300），model_2499，2048 envs，PLEN-Track3-Stand-NoPot-v0
+                              ALL              dv<=0.28（幾乎沒推，等同實機放手）
+基準  重心隨機化 ±1cm        80.1%  n=10042    100.0%  n=2263
+重心前移 2cm ← 對照組        83.0%  n=9730      98.3%  n=2216
+重心後移 2cm（電池包方向）   62.5%  n=11159     90.1%  n=2414
+重心後移 3cm                 45.2%  n=12591     64.9%  n=2812
+```
+
+**The control is what makes this a result rather than a distribution-violation truism.** Forward
+2 cm is statistically indistinguishable from the randomised baseline despite being equally far
+outside the trained +-1 cm range. Backward 2 cm is not. The failure is direction-specific, so the
+cause is not "the COM left the trained set" but the backward direction itself -- consistent with the
+support polygon being longer in front of the ankle than behind it (plausible, not yet verified).
+
+`dv<=0.28` -- the band whose impulses are near zero, i.e. the sim's closest analogue to a hands-off
+robot -- had been pinned at 100.0 % through every condition tried to date, including friction at
+0.30/0.25 and the widened verdict window. **COM back 3 cm is the first condition to break it
+(64.9 %).**
+
+**Operator evidence the same night, not yet quantified:** a counterweight added to the front of the
+real robot increased standing time "a lot". Seconds to be measured 2026-09-05. Direction agrees with
+the sim; magnitude is unknown and no gap size may be computed from it until measured.
+
+**Two remedies, decision deferred until that number exists:** ballast or moving the battery pack
+(fast, same-day, leaves the distribution violation in place), versus widening the COM randomisation
+range past the real offset and retraining (4096 envs, but deployment stops depending on ballast).
+Track 2's walking gait moves the COM dynamically, so the second is likely mandatory there
+regardless of what Track 3 needs.
+
+
+### DECISION RECORD — 2026-09-05: dose-response on `rew_joint_velocities`, running
+
+Operator's observation on the real machine: the feet skitter like ice-skating rather than taking
+steps, and that jitter is a plausible source of the shaking. What is wanted is a fast but
+**non-repeating** step, not a high-frequency tremor in place.
+
+The reward ledger says the penalty that would price that behaviour is effectively free. From the
+control run's final episode rewards: `joint_velocities` costs **-0.0093 against an alive stream of
++1.0741 -- 0.9 %**, while `joint_accelerations` costs -0.1789 and `stance_feet_slip` -0.3606. The
+policy pays almost nothing for moving its joints fast.
+
+**Design: one knob, two doses, and a zero-dose control that already exists.**
+
+```
+control (do not re-run)  rew_joint_velocities = -5.0e-4   2026-09-02_11-18-13/model_2499.pt
+arm A   jv20x                                   -1.0e-2   20x
+arm B   jv50x                                   -2.5e-2   50x
+```
+
+All three differ in exactly one number: same task (`PLEN-Track3-Stand-NoPot-v0`), same 4096 envs,
+same seed 0, same 2500 iterations. Applied as a Hydra override, so **no code changed and no existing
+checkpoint changes meaning**; the override was verified in the run's own `params/env.yaml`.
+
+A dose-response on one knob rather than two different knobs, because lesson 5 of this plan is that an
+A/B without a control reads backwards. Two doses plus a zero point answer both "does it help" and
+"does it overshoot"; two confounded knobs answer neither.
+
+**Dose sizing:** held behaviour constant, 20x would cost 0.186 and 50x 0.465 -- 17 % and 43 % of the
+alive stream. 43 % is deliberately at the edge where a penalty starts deleting behaviour rather than
+shaping it (`rew_lean_bias` pays 43 %; `rew_base_rotation = -60` straightened the torso by deleting
+the catch step). If arm B collapses, that is itself the answer.
+
+**Acceptance, in order:** GUI first, always. Then `n_touchdown` (control 11.57 per episode) should
+fall -- **but falling to zero is a failure, not a success**, because it means the policy stopped
+stepping to catch itself. Then `stance_feet_slip` (-0.3606). **`alive` and `termination` must be read
+alongside**: less jitter but shorter standing is a loss. Finally `track2_standtime.py --push-scale 0`
+and `track2_survival_probe.py --window 300` on all three points, against the control's 30720
+robot-seconds with zero falls and ALL 80.1 %.
+
+**If both arms lose**, the knob is wrong rather than the direction: move to
+`rew_action_smoothness` (second difference, which prices oscillation without pricing net travel --
+conceptually much closer to "fast but non-repeating"). Control value -0.004 costing -0.0742; start
+at -0.02. It is not queued only because the 10-hour GPU grant fits two runs at 703 iterations/hour.

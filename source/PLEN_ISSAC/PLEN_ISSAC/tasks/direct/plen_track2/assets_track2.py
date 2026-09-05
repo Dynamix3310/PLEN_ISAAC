@@ -123,9 +123,33 @@ PLEN_CFG_HIFI = PLEN_CFG.replace(
     },
 )
 
+##
+# MASS-CORRECTED ROBOT (2026-09-05). Additive: `PLEN_CFG` and `PLEN_CFG_HIFI` above are untouched,
+# so every existing checkpoint keeps its meaning.
+##
+# The URDF above models 10 of the robot's 18 servos and none of its electronics, wiring or
+# fasteners: 356 g against a scale reading of 800 g. `plen_real_m.urdf` adds the missing 444 g --
+# the 8 leg servos, 13.6 -> 15 g on the 10 that were modelled, the rear stack (UNO Q, perfboard,
+# DC-DC) on the battery link, PCA9685 + multiplexer + the 74 g counterweight on the chest face,
+# and wiring/fasteners spread over every link in proportion to its own mass. Geometry is
+# unchanged -- the converted base USD is byte-identical in size to the original -- so the spawn
+# height carries over. Full derivation and the parts list are in `BOM.md`.
+#
+# CONSEQUENCE: a policy trained here is NOT comparable to one trained on `PLEN_CFG`. It is a
+# 2.25x heavier robot whose legs carry 2.94x the mass, which is the point.
+PLEN_TRACK2_M_USD_PATH = str(_TRACK2_PROJECT_ROOT / "usd_real" / "plen_m" / "plen_m.usd")
+
+PLEN_M_CFG = PLEN_CFG.replace(spawn=PLEN_CFG.spawn.replace(usd_path=PLEN_TRACK2_M_USD_PATH))
+PLEN_M_CFG_HIFI = PLEN_CFG_HIFI.replace(
+    spawn=PLEN_CFG_HIFI.spawn.replace(usd_path=PLEN_TRACK2_M_USD_PATH)
+)
+
 __all__ = [
     "PLEN_CFG",
     "PLEN_CFG_HIFI",
+    "PLEN_M_CFG",
+    "PLEN_M_CFG_HIFI",
+    "PLEN_TRACK2_M_USD_PATH",
     "PLEN_TRACK2_ARM_ACTUATOR_CFG",
     "PLEN_TRACK2_ARM_JOINT_NAMES",
     "PLEN_TRACK2_ARM_HIFI_ACTUATOR_CFG",

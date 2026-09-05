@@ -231,3 +231,22 @@ gym.register(
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
     },
 )
+
+
+# MASS-CORRECTED ROBOT (2026-09-05). The URDF every task above uses weighs 356 g; the real robot
+# weighs 800 g on a scale, because the description models 10 of 18 servos and none of the
+# electronics, wiring or fasteners. This task is the same Track 3 problem on a robot that weighs
+# what the hardware weighs, with `com_displacement` widened to cover where the rear electronics
+# stack sits. See `BOM.md` for the parts list and the derivation.
+#
+# NOT COMPARABLE TO ANY EARLIER CHECKPOINT -- it is a different robot, 2.25x heavier overall and
+# 2.94x heavier per leg. Every baseline has to be re-established on it.
+gym.register(
+    id="PLEN-Track3-Stand-Mass-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandMassEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
+    },
+)

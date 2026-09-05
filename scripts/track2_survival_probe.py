@@ -52,6 +52,18 @@ parser.add_argument("--friction", type=float, nargs=2, default=None, metavar=("S
                          "policy ever trained on -- a distribution violation, not a hard sample. "
                          "Pinning both to a single value removes the randomisation entirely, so "
                          "the number this produces is survival at exactly that friction.")
+parser.add_argument("--window", type=int, default=0,
+                    help="policy steps to watch after each push before calling it survived. "
+                         "0 = the task's own push_recovery_window_steps, which is 25 -- a QUARTER "
+                         "SECOND. A robot that takes a shove, holds for 250 ms and topples two "
+                         "seconds later scores that push as SURVIVED, which is why the headline "
+                         "99 %% does not contradict watching it fall in the GUI. Set this to 200 "
+                         "for a 2 s verdict, 500 for 5 s.")
+parser.add_argument("--com", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
+                    help="PIN the torso centre-of-mass displacement [m] instead of randomising it "
+                         "over the trained +-0.01 m per axis. The battery pack sits on the robot's "
+                         "back, and the operator reports it leaning backwards; if that offset is "
+                         "more than a centimetre it is outside anything the policy trained on.")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 
@@ -111,6 +123,25 @@ def main() -> int:
             print("[SURV] *** this is BELOW the trained range. The policy never saw ground this "
                   "slippery, so a survival drop here is a distribution violation, not a "
                   "difficulty setting. ***")
+
+    if args_cli.com is not None:
+        cx, cy, cz = (float(v) for v in args_cli.com)
+        was = dict(cfg.events.com_displacement.params["com_range"])
+        cfg.events.com_displacement.params["com_range"] = {
+            "x": (cx, cx), "y": (cy, cy), "z": (cz, cz)}
+        print(f"[SURV] *** COM PINNED at x={cx} y={cy} z={cz} m "
+              f"(was randomised over x{was['x']} y{was['y']} z{was['z']}) ***")
+        if max(abs(cx), abs(cy), abs(cz)) > 0.01 + 1e-9:
+            print("[SURV] *** this is OUTSIDE the trained +-0.01 m range. A drop here is a "
+                  "distribution violation, not a difficulty setting. ***")
+
+    if args_cli.window > 0:
+        was_w = int(cfg.push_recovery_window_steps)
+        cfg.push_recovery_window_steps = int(args_cli.window)
+        print(f"[SURV] *** recovery window {was_w} -> {args_cli.window} steps "
+              f"({was_w / 100.0:.2f} s -> {args_cli.window / 100.0:.2f} s) ***")
+        print("[SURV] survival now means 'did not fall within that long of the push', so this "
+              "number is NOT comparable with any run at the default 25 steps.")
 
     agent_cfg = PPORunnerCfg()
     env = gym.make(args_cli.task, cfg=cfg)

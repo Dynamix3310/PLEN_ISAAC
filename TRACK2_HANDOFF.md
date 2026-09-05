@@ -1,4 +1,234 @@
-# Track 2 handoff — current state, 2026-09-04
+# Track 2 handoff — current state, 2026-09-05
+
+## 2026-09-05 16:36 — 模擬機器人只有實機一半重。這是目前最大的 sim2real 缺陷
+
+**實測：整機含配重約 800 g。模擬的 URDF 是 356 g。** 完整零件表、質量帳與推導在 `BOM.md`
+（本專案第一份 BOM）。
+
+```
+電子＋線材＋五金    236.0 g   29.5%   模型完全沒有這個類別
+沒建模的 8 顆舵機   120.0 g   15.0%   全部在腿上
+配重（訓練後才加）   74.0 g    9.2%
+既有 10 顆低估       14.0 g    1.8%   13.6 -> 15 g
+合計缺口            444.0 g   55.5%
+```
+
+**擺腿慣量是最要命的一項**：模型一條腿 39.4 g，實機 115.8 g（6 顆舵機 ×15 g ＋ 結構），
+**2.94 倍** —— 同樣力矩只有 34% 的加速度。這直接對上「模擬跨步會懸空、實機腳抬不起來」。
+
+**已建好並在訓練中**：`PLEN-Track3-Stand-Mass-v0`，run `2026-09-05_16-36-14_mass`，
+4096 envs / 2500 迭代 / seed 0，約 20:15 完成，之後自動接離地高度、站立時間、推力存活三項量測。
+全部新增，`PLEN_CFG` 與所有既有 checkpoint 意義不變；四道 gate 全過。
+
+**三個順帶修掉的舊錯誤**：
+
+1. **`com_range` 從來不是全身毫米** —— 事件只移動 `torso` 一個剛體（舊模型 17.5%），所以
+   「重心後移 2cm」實際只移全身 4 mm。數字沒錯、標籤錯了，敏感度是原本以為的五倍。新 task
+   改打 `torso` + `battery`（43.1%，增益 0.431 mm/mm、零串擾）。**不要改成打全部剛體**：
+   實測會把 39% 的橫向偏移串進純前後請求。
+2. **`TRACK2_SIM2REAL.md:467`「雙肘實機沒有舵機」是錯的** —— 操作者確認 18 軸全裝，只有雙肘
+   未接線。`TRACK2_PLAN.md:295` 才對。
+3. **`add_base_mass` 改對稱** U(−50, +50) g（舊的 U(0, +100) 在量出質量之後等於系統性偏重）。
+
+## 2026-09-05 08:51 — 劑量反應跑完了：純速度懲罰是錯的旋鈕。ANSWERED
+
+兩趟都完成（各 2500 迭代、零 Traceback、`push_scale` 都收在 1.0）。全部數字與方法在
+`logs/stages/2026-09-05_jv_dose_response/README.md`（worktree 外）。
+
+```
+                            control      jv20x      jv50x
+權重                        -0.0005      -0.01     -0.025
+原始關節速度 = 付的錢/權重     16.5       13.9       10.1
+落腳次數 / 秒                  2.05       2.24       2.19   <- 反而變多
+alive                         0.967      1.030      0.808
+推力存活 ALL（窗 3 s）         80.1       81.3       62.9
+重心後移 2cm  dv<=0.28         90.1       81.9       78.6   <- 最貼近實機那格
+```
+
+三個讀法：
+
+1. **旋鈕有效但買錯東西。** 關節確實變慢（單調），**落腳頻率卻上升** —— 它把大動作換成更多
+   小碎步。純速度懲罰連正常跨步一起罰，最省錢的解法就是每步做小做多。
+2. **50 倍把接步刪掉了**，形狀很好認：不推時 99.9% 完全正常，一被推就崩（dv 0.56 是
+   52.4 → 21.0）。與當年 `rew_base_rotation=-60` 同型態，差別是這次有對照組與劑量。
+3. **jv20x 在正常重心下的 +1.2 分落在 seed 雜訊裡**（本專案量過同設定換 seed 差 1.8 分），
+   但在電池包重心下掉 8.2 分、n≈2500、約 8 個標準誤，**那個不是雜訊**。重心正常打平、偏心就輸。
+
+方法上兩件要帶走的：**「原始關節速度 = 付的錢 ÷ 權重」才是行為錨點**（只看 logged penalty
+會把「權重變大」誤讀成「行為改變」，null 行為給的就是剛好 20 倍）；**落腳次數必須除以回合秒數**
+（回合變長會免費多收落腳，jv20x 回合長 6%）。不推的站立時間三組全零跌倒，天花板效應，別再拿它
+當鑑別指標。
+
+**GUI 判定尚未做** —— 上面全部是純量，這專案的眼睛已經推翻過純量六次。
+
+**接續中**：08:53 自動開了交接文件預留的備案 `as5x`（`rew_action_smoothness` -0.004 → -0.02，
+罰二階差分＝罰抖不罰走），約 13:00 完成。砍法 `pkill -f '^python -u scripts/rsl_rl/train\.py'`。
+
+---
+
+
+## 2026-09-05 凌晨 —— 明天第一件事，以及目前最大的 gap
+
+**最大的 sim2real gap 是重心後移，而且實機那邊已經有一個定性印證等著被量化。**
+
+先把兩邊放在同一種量測上（這是第一次）：
+
+```
+模擬  預設條件、完全不推、30720 機器人秒   0 次跌倒（全部撐到 20 秒上限）
+實機  ovs=0、放手、無外力                  中位 2.77 秒（0.40 - 10.02，散 25 倍）
+```
+
+重心掃描，判定窗 3 秒，**前向當對照組**：
+
+```
+判定窗一律 3 秒（--window 300），model_2499，2048 envs，PLEN-Track3-Stand-NoPot-v0
+                              ALL              dv<=0.28（幾乎沒推，等同實機放手）
+基準  重心隨機化 ±1cm        80.1%  n=10042    100.0%  n=2263
+重心前移 2cm ← 對照組        83.0%  n=9730      98.3%  n=2216
+重心後移 2cm（電池包方向）   62.5%  n=11159     90.1%  n=2414
+重心後移 3cm                 45.2%  n=12591     64.9%  n=2812
+```
+
+* **前移 2cm ~= 基準**，後移 2cm 明顯掉。兩者同樣偏離訓練的 ±1cm 一倍，所以**不是**
+  「離開訓練分布就崩」，是**往後特別糟**。對照組成立，結論才收斂。
+* `dv<=0.28`（推力接近零，等同實機放手）之前在所有條件下都是 100.0%，含摩擦 0.30/0.25。
+  **後移 3cm 是第一個打破它的（64.9%）** —— 唯一能在模擬重現實機「自己倒」的條件。
+
+### 明天第一件事：量實機加配重的站立秒數
+
+操作者 2026-09-04 深夜已試過在機器人前面加配重，回報站立時間「高很多」，**但沒量秒數**。
+在拿到這個數字之前不要開重訓，也不要據此計算 gap 大小 —— 目前只有方向，沒有量值。
+
+量的時候：
+
+* `deploy/track3_handsoff_timer.py`，全程確認 `outputs` 為 True（見 `standing-metric-needs-hands-off`）
+* 至少三趟比中位數，對照無配重基準 `0.40 1.41 1.59 1.91 2.77 4.41 7.09 9.43 10.02`
+* **記下配重重量與相對腳踝的水平距離**，否則換算不回重心偏移量，兩條修法就沒得選
+* 25 倍變異還在，單趟不算數
+
+拿到之後二選一：加配重／移電池（快，治標，模擬的分布違反還在）；或把 `com_displacement`
+的 `com_range`（現在每軸 ±0.01 m）拉大到涵蓋實機真值後重訓（4096 envs，治本）。
+Track 2 走路會動態移重心，那邊多半躲不掉治本。
+
+### 順帶確立的
+
+* **判定窗 0.25 秒 vs 3 秒：同一顆策略 ALL 99.2% vs 80.1%。** 引用存活率一律要標判定窗。
+* 摩擦掃描要重做（舊結論已作廢），觀測分布要用可比取樣重做，左膝 `adc2deg` 方向反了要修。
+
+---
+
+
+## 2026-09-04 EVENING — this half-retracts the section below it. Read both
+
+The morning section is right about the hardware and the procedure. It is wrong about **where the
+gap is**, and the correction came from the operator watching the GUI rather than from any number.
+
+### The measurement everything had been leaning on does not measure standing
+
+```python
+push_recovery_window_steps = 25      # 25 steps @ 100 Hz = 0.25 seconds
+```
+
+`track2_survival_probe.py`'s "99 % survival" means **"did not fall within a quarter second of a
+push"**. Take a shove, hold 250 ms, topple two seconds later -- that push scores as SURVIVED.
+`n=16324` counts push events, not episodes. `dv<=0.28 -> 100.0 %` is near-trivial under that
+definition.
+
+**Void, therefore:** "sim 99 % versus robot 2.77 s" as a statement of the gap, and the same day's
+friction sweep conclusion. The sweep numbers are kept for the record but prove nothing about
+friction, because the metric is insensitive to it:
+
+```
+baseline randomised 0.4-1.0 / 0.3-0.9   ALL 99.2 %   dv<=.28 100.0 %
+PETG upper 0.45 / 0.40                  ALL 99.4 %   dv<=.28 100.0 %
+PETG lower 0.30 / 0.25                  ALL 99.5 %   dv<=.28 100.0 %
+```
+
+Right tools now exist: `scripts/track2_standtime.py` (no pushes, distribution of seconds-to-fall)
+and `--window N` on the survival probe.
+
+### Cleared by measurement -- do not re-derive these
+
+```
+actuator tracking   one analysis, both sides:
+                    sim loaded   gain 0.501  lag 100 ms
+                    robot loaded gain 0.684  lag 110 ms
+                    robot hung   gain 0.744 / 0.795  lag 100 ms
+                    the SIM's actuator is the pessimistic one. No retrain for it.
+flight phase        sim's own Stand policy lifts a foot a MEDIAN 1.2 mm for 55 ms;
+                    6.9 % of lift-offs clear 10 mm. The premise was wrong; SIM2REAL 1c
+                    is marked RETRACTED.
+IMU mounting angle  torso_grav reaches [0,0,-1] on the robot -- plen_imu_mount.json works,
+                    the policy is not fed a permanent lean.
+default pose, sign  operator had already verified URDF vs servo defaults; sign is -1 only
+                    on CH0/CH6.
+```
+
+The control that proves the instrument: the two hip yaws have no potentiometer, so the board fills
+them from its own command chain and must score exactly gain 1.000 at 10 ms lag. Every capture did.
+
+### The hardware fault that made the morning's numbers worse than they should have been
+
+**The left-knee servo's ground wire had come off** -- found by the operator. It is the servo's
+drive return AND the potentiometers' reference, so one wire took out all ten ADC channels, made the
+servos jitter, dropped standing from a 5.75 s median to 1.19 s, and made the pre-pose tilt swing
+7-22 deg where a locked pose should be flat. After the repair the pre-pose sat still at 13.4 deg
+and the next trial ran **10.02 s, the project record**. It broke twice in one day: **add strain
+relief**.
+
+Two-minute test for a dead pot supply: compare a WIRED mux channel against an UNWIRED one (mux 7,
+11, 12, 13, 14, 15 are free). If the wired one reads no higher than an empty pin, the reference or
+ground is gone. Measured: mux 0 moved 7 -> 126 counts across a 50 deg sweep while empty mux 12 read
+875-929.
+
+### Board and toolchain traps found this session
+
+* **Push mode may not come up after a cold boot.** Uplink drops to 11 Hz while `/api/state`'s
+  `frames` and `push_hz` freeze at stale values and look fine. Check `push_enabled` in
+  `/api/prof`; fix with `POST /api/mode?m=push`. Verify this before any standing trial.
+* **`max_cmd_gap_ms` is a cumulative maximum**, not per-trial. Record the baseline before each
+  trial. `cmd_gaps_over_wd` is the one that says a gap really exceeded the watchdog.
+* **A `watchdog_trips` of 1 is usually the startup window**, not a fault, when
+  `cmd_gaps_over_wd` is 0 for the same run.
+* **Isaac hangs on clean exit** after printing its results; a sequential script blocks on a process
+  that has already finished. Judge by the log's mtime, kill with a pattern anchored on
+  `^python -u scripts/<name>\.py`, and give each condition its own `timeout`.
+* `--trackrec` with `--ovs 0` silently recorded ten frozen columns and scored gain 0.000 on every
+  joint. It now refuses.
+
+### Calibration changed
+
+`plen_pot_calibration.json` ch8 `default_deg` 100 -> 120 and ch9 67 -> 60, after the operator
+remounted those two servo horns during the repair. Backup:
+`plen_pot_calibration.json.bak_20260904_before_ch8_ch9`. **The app must be restarted to load it** --
+the calibration is read once at startup and there is no reload endpoint.
+
+**The left knee's measurement is inverted** in three separate captures (-0.35, -0.57, -0.40). Fix
+its `adc2deg` table, **not** its `sign`: `sign` is used by `rad_to_deci_deg` as well, so flipping it
+reverses the commanded direction too. Not urgent for Track 3, mandatory before the Track 2 champion.
+
+### Where to look next, in order
+
+1. **COM offset from the battery pack.** The operator's own observation: the robot feels like it
+   leans backwards under the weight on its back. Sim randomises COM over **+-1 cm** only, so a
+   larger real offset is a distribution violation, exactly like the friction argument.
+   `--com X Y Z` pins it. **Run the forward direction as a control**: if forward hurts equally, the
+   problem is not the battery's position but any COM offset at all, and the fix is completely
+   different (a counterweight versus a retrain).
+2. Friction, re-measured with a metric that can see it.
+3. Observation distribution, sampled comparably -- the 2026-09-04 capture is unusable because the
+   robot spent most of it falling while the sim mostly stood.
+4. Mass against the URDF. Needs a scale, and a mismatch means retraining.
+
+**Unexplained, and possibly the best clue:** the robot's nine valid hands-off trials span
+**0.40 to 10.02 s, a 25x spread**, and the straighter it starts the faster it falls. The sim shows
+no such variance.
+
+Tools committed as `eb278cf`. Data and a 123-line README:
+`logs/stages/2026-09-04_track3_cmd_tracking/`.
+
+---
+
 
 ## WHAT CHANGED ON 2026-09-04 — read this before the 08-12 section, which it partly supersedes
 
