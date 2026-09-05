@@ -29,20 +29,65 @@
 > 沒看到這事發生」。**模擬裡輕飄飄的腿抬得起來，實機重 2.94 倍的腿抬不起來。**
 > 這是目前唯一有量化支撐的結構性解釋，而且不是調獎勵能修的。
 >
-> ## GPU 上正在跑的就是這件事
+> ## ⏳ GPU 上有一趟訓練正在跑，那是你接手的第一件事
+>
+> **2026-09-05 16:36 開跑，約 20:15 訓練完成，之後自動接三項量測，全部跑完約 21:30。**
+> 上一個 session 在 16:40 左右交班，訓練與量測**都不需要你做任何事就會自己跑完**。
 >
 > ```
-> task     PLEN-Track3-Stand-Mass-v0        新註冊，質量修正後的機器人
-> run      logs/rsl_rl/plen_teacher/2026-09-05_16-36-14_mass
-> 設定     4096 envs、2500 迭代、seed 0     16:36 開跑，約 20:15 完成
-> 之後     自動接三項量測（離地高度、站立時間、推力存活）
-> log      /home/dynamix/.claude/jobs/d86073fa/tmp/train_mass.log
-> 鏈條     .../tmp/mass_chain.log
+> task      PLEN-Track3-Stand-Mass-v0
+> run       logs/rsl_rl/plen_teacher/2026-09-05_16-36-14_mass
+> 設定      4096 envs、2500 迭代、seed 0
+> 訓練 log  /home/dynamix/.claude/jobs/d86073fa/tmp/train_mass.log
+> 鏈條 log  /home/dynamix/.claude/jobs/d86073fa/tmp/mass_chain.log
+> 鏈條腳本  /home/dynamix/.claude/jobs/d86073fa/tmp/train_mass_chain.sh
+> 卡死清除  /home/dynamix/.claude/jobs/d86073fa/tmp/hangkill_mass.sh（已 setsid 脫鉤在跑）
 > ```
 >
-> **三項量測裡「離地高度」最重要**（`scripts/track2_flight_phase.py`）。舊機器人的擺動腳
-> 中位只離地 1.2 mm；如果重了 2.94 倍之後策略還能讓腳離地，那模擬與實機的差距就換了個位置，
-> 要重新找；如果離地變成 0，那就複製出了實機的症狀，而那是好消息 —— 代表模擬終於能重現問題。
+> ### 怎麼判斷跑到哪了
+>
+> ```bash
+> grep -E 'ETA|Iteration time' .../tmp/train_mass.log | tail -2     # 訓練進度
+> grep -c '^Traceback' .../tmp/train_mass.log                       # 應為 0
+> tail -40 .../tmp/mass_chain.log                                   # 鏈條走到第幾步
+> grep 'MASS CHAIN DONE' .../tmp/mass_chain.log                     # 有這行就是全部跑完
+> ```
+>
+> **判斷「跑完沒」看 log 內容，不要看行程還在不在** —— Isaac 印完結果不一定退出（記憶
+> `isaac-hangs-on-clean-exit`）。鏈條每步各自包 `timeout`，另外掛了 `hangkill_mass.sh`：
+> 看到 log 裡的完成標記、且該 log 已 120 秒沒動靜、而行程還活著，就砍掉讓鏈條前進。
+> 它只判每種 log 裡最新的那個，所以不會誤殺正在跑的步驟。
+>
+> ### 三項量測，以及哪一項最重要
+>
+> ```
+> 1  track2_flight_phase.py   離地高度   -> .../tmp/mass_flight.log
+> 2  track2_standtime.py      站立時間   -> .../tmp/mass_stand.log
+> 3  track2_survival_probe.py 推力存活   -> .../tmp/mass_surv.log   (window 300)
+> ```
+>
+> **離地高度排第一。** 舊的 356 g 機器人擺動腳中位只離地 **1.2 mm**、滯空 55 ms
+> （2026-09-04 量的，1920 機器人秒、3801 次離地）。腿重了 2.94 倍之後：
+>
+> * **離地仍然有** -> 模擬與實機的差距換了位置，要重新找，質量不是唯一答案；
+> * **離地掉到接近 0** -> **複製出了實機的症狀，這是好消息** —— 模擬終於能重現「腳抬不起來」，
+>   之後的改動就有可量測的靶。
+>
+> ### 拿到結果之後，三件事按順序
+>
+> 1. **先開 GUI 給操作者看。** 這專案的規矩是眼睛推翻純量，已經翻過六次。
+>    `bash /home/dynamix/.claude/jobs/d86073fa/tmp/gui.sh` 有現成的（要加一個 `mass` 分支，
+>    或直接用 `scripts/track2_play_stand.py --task PLEN-Track3-Stand-Mass-v0`）。
+> 2. **不要跟任何舊數字比。** 800 g、腿 2.94 倍重，等於換了一台機器。
+>    `80.1% / 62.5% / 30720 機器人秒零跌倒` 那些基準**全部屬於 356 g 那台**。
+>    這趟量到的就是新機器人的第一組基準，之後才有東西可比。
+> 3. **把資料歸檔到 worktree 外**（`logs/stages/`，見記憶 `archive-before-worktree-delete`）。
+>
+> ### 如果訓練失敗了
+>
+> log 裡有 `Traceback` 就先讀那個。若鏈條整個死掉而 checkpoint 有存到，
+> `train_mass_chain.sh` 後半段的三個量測可以照抄出來單獨跑（它會自己找最新的 `*_mass` 目錄，
+> 沒有 `model_2499.pt` 就退而用最後一個 checkpoint，並在 log 裡標明）。
 >
 > ## 全部是新增的，舊東西一個都沒動
 >
