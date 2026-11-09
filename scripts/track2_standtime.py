@@ -58,6 +58,12 @@ parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--push-scale", type=float, default=0.0,
                     help="0 = NO PUSHES, which is the point. Raise it only deliberately.")
 parser.add_argument("--friction", type=float, nargs=2, default=None, metavar=("STATIC", "DYNAMIC"))
+parser.add_argument("--com", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
+                    help="PIN the com_displacement event instead of randomising it. Units are the "
+                         "EVENT's, not whole-body millimetres: on the mass-corrected task the "
+                         "event moves torso+battery (43.1 % of the mass) so the whole-body shift "
+                         "is 0.431 x what you ask for. Same flag and same semantics as "
+                         "track2_survival_probe.py --com.")
 parser.add_argument("--out", type=str, default="")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
@@ -101,6 +107,13 @@ def main() -> int:
         cfg.events.physics_material.params["static_friction_range"] = (st, st)
         cfg.events.physics_material.params["dynamic_friction_range"] = (dy, dy)
         print(f"[STAND] friction pinned static {st} dynamic {dy}")
+    if args_cli.com is not None:
+        cx, cy, cz = (float(v) for v in args_cli.com)
+        was = dict(cfg.events.com_displacement.params["com_range"])
+        cfg.events.com_displacement.params["com_range"] = {
+            "x": (cx, cx), "y": (cy, cy), "z": (cz, cz)}
+        print(f"[STAND] *** COM PINNED at x={cx} y={cy} z={cz} m "
+              f"(was randomised over x{was['x']} y{was['y']} z{was['z']}) ***")
 
     print(f"[STAND] task {args_cli.task}  checkpoint {ckpt.name}")
     print(f"[STAND] push scale {args_cli.push_scale}  (0 = nobody touches it)")

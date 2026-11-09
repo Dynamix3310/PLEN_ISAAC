@@ -41,6 +41,13 @@ parser.add_argument("--num_envs", type=int, default=4000)
 parser.add_argument("--steps", type=int, default=3000)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--bin", type=float, default=0.07)
+parser.add_argument(
+    "--by_dir", action="store_true", default=False,
+    help="ALSO split survival by the push's DIRECTION in the body frame. Added 2026-09-07 after "
+         "the operator pointed out that a wide stance widens the LATERAL support polygon and does "
+         "nothing fore-aft, so one pooled number hides the case that needs the catch step. The "
+         "existing tables are printed unchanged, so archived comparisons stay valid.",
+)
 parser.add_argument("--pin_scale", type=float, default=-1.0,
                     help="push curriculum scale to pin at. <0 derives it from the checkpoint's "
                          "iteration, which is what the group probes do. Set it EXPLICITLY and "
@@ -162,12 +169,14 @@ def main() -> int:
     ev_on = torch.zeros(N, dtype=torch.bool, device=dev)
     ev_t = torch.zeros(N, dtype=torch.long, device=dev)
     ev_dv = torch.zeros(N, device=dev)
+    ev_fx = torch.zeros(N, device=dev)   # body-frame x component of the impulse (fore/aft)
+    ev_fy = torch.zeros(N, device=dev)   # body-frame y component (lateral)
     recs = []
     n_timeout = 0
 
     def close(mask, survived: bool):
         for i in mask.nonzero(as_tuple=False).flatten().tolist():
-            recs.append((float(ev_dv[i]), survived))
+            recs.append((float(ev_dv[i]), survived, float(ev_fx[i]), float(ev_fy[i])))
 
     obs = wrapped.get_observations()
     with torch.inference_mode():
@@ -200,6 +209,8 @@ def main() -> int:
                 ev_on = ev_on | ok
                 ev_t = torch.where(ok, torch.zeros_like(ev_t), ev_t)
                 ev_dv = torch.where(ok, mag, ev_dv)
+                ev_fx = torch.where(ok, e._push_force_b[:, 0], ev_fx)
+                ev_fy = torch.where(ok, e._push_force_b[:, 1], ev_fy)
 
     print(f"[SURV] {len(recs)} closed push events, {n_timeout} discarded to episode timeout, "
           f"{int(ev_on.sum())} still open")
@@ -216,6 +227,40 @@ def main() -> int:
     print(f"{'ALL':>6s} | {100 * sum(1 for r in recs if r[1]) / max(1, len(recs)):8.1f} {len(recs):10d}")
     print(f"{'dv<=.28':>6s}| {100 * sum(1 for r in low if r[1]) / max(1, len(low)):8.1f} {len(low):10d}"
           "     <- the band that matters: the real robot falls with NO push at all")
+
+    if args_cli.by_dir:
+        # WHY THIS EXISTS. A wider stance widens the support polygon SIDEWAYS and leaves the
+        # fore-aft depth exactly as it was -- that is set by the 62.9 mm sole length, which no
+        # stance change touches. Pooling every direction into one survival number therefore hides
+        # the only case that still needs a catch step. Geometry, on the 2026-09-07 wide checkpoint:
+        #
+        #     lateral   half-width 80.4 mm  ->  0.702 m/s absorbed without stepping
+        #     forward   half-depth 41.2 mm  ->  0.360
+        #     backward  half-depth 21.6 mm  ->  0.189   (the CoM sits 9.76 mm behind sole centre)
+        #
+        # so a dv 0.25 push has to be caught if it points backwards and can be absorbed if it
+        # points sideways, and one pooled percentage cannot tell those apart.
+        def table(title, sel):
+            if not sel:
+                print(f"  {title:<26s}      --        0")
+                return
+            low_s = [r for r in sel if r[0] <= 0.28]
+            lo = (f"{100 * sum(1 for r in low_s if r[1]) / len(low_s):8.1f}" if low_s else "      --")
+            print(f"  {title:<26s} {100 * sum(1 for r in sel if r[1]) / len(sel):8.1f} {len(sel):8d}"
+                  f"   {lo} {len(low_s):8d}")
+
+        print("\n=== SPLIT BY PUSH DIRECTION (body frame) ===")
+        print(f"  {'':<26s} {'surv% ALL':>8s} {'n':>8s}   {'dv<=.28':>8s} {'n':>8s}")
+        table("lateral-dominant |y|>|x|", [r for r in recs if abs(r[3]) > abs(r[2])])
+        table("fore-aft-dominant |x|>|y|", [r for r in recs if abs(r[2]) >= abs(r[3])])
+        print()
+        table("  pushed LEFT   (+y)", [r for r in recs if abs(r[3]) > abs(r[2]) and r[3] > 0])
+        table("  pushed RIGHT  (-y)", [r for r in recs if abs(r[3]) > abs(r[2]) and r[3] < 0])
+        table("  pushed FORWARD(+x)", [r for r in recs if abs(r[2]) >= abs(r[3]) and r[2] > 0])
+        table("  pushed BACK   (-x)", [r for r in recs if abs(r[2]) >= abs(r[3]) and r[2] < 0])
+        print("\n  READ IT LIKE THIS: if the lateral rows are far above the fore-aft rows, the")
+        print("  stance is doing the work and the catch step is only being exercised fore-aft.")
+        print("  A wider stance cannot move the fore-aft rows -- only sole LENGTH or the CoM can.")
     return 0
 
 

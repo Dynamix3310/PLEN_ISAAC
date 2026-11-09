@@ -70,6 +70,67 @@ def randomize_com_and_track(
     env._com_displacement[env_ids.to(env.device)] = rand_samples.to(env.device)
 
 
+def randomize_com_absolute_and_track(
+    env,
+    env_ids: torch.Tensor | None,
+    com_range: dict[str, tuple[float, float]],
+    asset_cfg: SceneEntityCfg,
+):
+    """`randomize_com_and_track` with the accumulation bug taken out.
+
+    MEASURED 2026-09-06, `scripts/track2_com_drift_probe.py`: the original -- and the stock
+    `isaaclab.envs.mdp.events.randomize_rigid_body_com` it copies -- reads the CURRENT centre of
+    mass and ADDS the new sample to it::
+
+        coms = asset.root_physx_view.get_coms().clone()
+        coms[env_ids[:, None], body_ids, :3] += rand_samples
+
+    Nothing in IsaacLab ever writes the CoM back to its default (`set_coms` appears in exactly one
+    place, that event), so at ``mode="reset"`` every reset stacks another sample on the last and the
+    CoM performs an unbounded RANDOM WALK.  Pinned at +10 mm the probe measured +60 mm after six
+    resets, exactly linear.  The stock docstring does warn -- "recommended to use this function only
+    during the initialization of the environment" -- and its sibling `randomize_rigid_body_mass` is
+    written correctly, restoring ``asset.data.default_mass`` before applying its operation.  The CoM
+    one simply has no such step.
+
+    Why it matters more than it looks: an environment that falls resets, and a reset moves its CoM
+    again, so a policy that falls often gets a progressively more lopsided robot.  That is a
+    positive feedback loop, and it makes the spread scale with how badly the policy is doing rather
+    than with anything the task intended.
+
+    This version caches the default CoM on its first call -- which is the initial reset, before
+    anything has touched it -- and thereafter writes ``default + sample`` instead of
+    ``current + sample``.  Same distribution, same tracking buffer, no memory between resets.
+    """
+    _ensure_buffer(env, "_com_displacement", 3)
+    asset = env.scene[asset_cfg.name]
+    if env_ids is None:
+        env_ids = torch.arange(env.scene.num_envs, device="cpu")
+    else:
+        env_ids = env_ids.cpu()
+
+    body_ids = asset_cfg.body_ids
+    if isinstance(body_ids, slice):
+        body_ids = torch.arange(asset.num_bodies, dtype=torch.int, device="cpu")
+    else:
+        body_ids = torch.tensor(body_ids, dtype=torch.int, device="cpu")
+
+    range_list = [com_range.get(key, (0.0, 0.0)) for key in ["x", "y", "z"]]
+    ranges = torch.tensor(range_list, device="cpu")
+    rand_samples = sample_uniform(ranges[:, 0], ranges[:, 1], (len(env_ids), 3), device="cpu")
+
+    coms = asset.root_physx_view.get_coms().clone()
+    # First call is the initial reset, so what we read here is still the description's own CoM.
+    if not hasattr(env, "_default_coms"):
+        env._default_coms = coms.clone()
+    coms[env_ids[:, None], body_ids, :3] = (
+        env._default_coms[env_ids[:, None], body_ids, :3] + rand_samples.unsqueeze(1)
+    )
+    asset.root_physx_view.set_coms(coms, env_ids)
+
+    env._com_displacement[env_ids.to(env.device)] = rand_samples.to(env.device)
+
+
 def randomize_friction_restitution_and_track(
     env,
     env_ids: torch.Tensor | None,
@@ -140,6 +201,7 @@ def push_robot_impulse(
     velocity_range: tuple[float, float],
     yaw_rate_range: tuple[float, float],
     asset_cfg: SceneEntityCfg,
+    axis_scale: tuple[float, float] = (1.0, 1.0),
 ):
     """D15 / plan amendment A1: a TRANSIENT shove, implemented as an instantaneous velocity impulse.
 
@@ -171,6 +233,26 @@ def push_robot_impulse(
     # planar shove only: a vertical impulse is not a shove, it is a hop
     dv = torch.zeros(n, 3, device=asset.device)
     dv[:, :2] = sample_uniform(*velocity_range, (n, 2), device=asset.device) * scale
+    # PER-AXIS WEIGHTING (2026-09-07). x is fore-aft, y is lateral, both in the WORLD frame -- for a
+    # standing robot spawned yaw-aligned they are the body axes too, which is the assumption the
+    # whole push analysis already makes.
+    #
+    # Why it exists: the wide default stance (`PlenTrack3StandWideEnvCfg`) widened the LATERAL
+    # support polygon 91.9 -> 160.8 mm and left the fore-aft depth exactly as it was -- that is set
+    # by the 62.9 mm sole length, which no stance change touches. Measured on the wide checkpoint,
+    # the velocity it can absorb WITHOUT stepping is 0.702 m/s sideways against 0.360 forward and
+    # 0.189 backward (the CoM sits 9.76 mm behind the sole centre). So under the stock isotropic
+    # push, most events no longer require a catch step at all, and the operator watched the catch
+    # step look absent at the trained ceiling on 2026-09-07.
+    #
+    # Scaling the axes changes WHICH disturbances the policy meets, not what it is paid for. This
+    # project has tried three reward terms against a behaviour and lost all three; the one change
+    # that worked moved the operating point instead. This is the same kind of lever.
+    #
+    # (1.0, 1.0) is the stock behaviour, so every existing task and checkpoint is untouched.
+    if axis_scale != (1.0, 1.0):
+        dv[:, 0] *= float(axis_scale[0])
+        dv[:, 1] *= float(axis_scale[1])
     dyaw = sample_uniform(*yaw_rate_range, (n,), device=asset.device) * scale
 
     root_vel = asset.data.root_vel_w[env_ids].clone()  # (n, 6) lin + ang, world frame

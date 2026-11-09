@@ -44,6 +44,7 @@ from .actuators_hifi import (
     apply_backlash_play,
     apply_mg90s_backlash,
     apply_mg90s_servo_loop,
+    mg90s_physical_step,
     apply_zero_order_hold,
     quantize_targets,
 )
@@ -169,9 +170,25 @@ class PlenTrack2Env(DirectRLEnv):
         # the same place in their own link frames -- they are mirrored in x, because the two ankle
         # joints hand their child link different frame conventions. Taking one for both puts the
         # right foot's support region 18.5 mm off. Keyed by name so the order cannot silently rot.
+        # SOLE GEOMETRY, cfg-overridable since 2026-09-07. `sole_extra_back_m` lengthens the sole
+        # rectangle toward the robot's REAR -- in BOTH foot link frames +y maps to world -x, which
+        # was checked against the FK rather than assumed. Default 0.0 reproduces the module
+        # constants exactly, so every task and checkpoint that predates the knob is untouched.
+        #
+        # Why the rear: the wide stance widened the LATERAL support 91.9 -> 160.8 mm and could not
+        # touch the fore-aft depth, which is the 62.9 mm sole length. With the CoM 9.76 mm BEHIND
+        # the sole centre the backward margin is only 21.6 mm against 41.2 forward, so backward is
+        # the direction that runs out first -- 0.189 m/s absorbed without a step, against 0.702
+        # sideways. Adding the length at the back attacks the worst direction for the least metal.
+        _extra = float(getattr(cfg, "sole_extra_back_m", 0.0))
         self._cp_sole_centers = [
-            capture_point.SOLE_CENTER_B[name] for name in ("l_foot", "r_foot")
+            (c[0], c[1] + 0.5 * _extra, c[2])
+            for c in (capture_point.SOLE_CENTER_B[name] for name in ("l_foot", "r_foot"))
         ]
+        self._cp_sole_half_extent = (
+            capture_point.SOLE_HALF_EXTENT[0],
+            capture_point.SOLE_HALF_EXTENT[1] + 0.5 * _extra,
+        )
 
         self._actions = torch.zeros(self.num_envs, self.cfg.action_space, device=self.device)
         self._previous_actions = torch.zeros(self.num_envs, self.cfg.action_space, device=self.device)
@@ -320,6 +337,10 @@ class PlenTrack2Env(DirectRLEnv):
             # JOINT'S OWN measured centre (was: one scalar deadband for every joint, scaled per
             # env). Shape (N, J).
             self._deadband_rad = self._bench_backlash.repeat(self.num_envs, 1)
+            # output-side play (off by default); per env so a probe can compare settings side by side
+            self._output_play = torch.full(
+                (self.num_envs, 1), float(self.cfg.hifi.output_play_rad), device=self.device
+            )
             self._servo_speed = self._bench_speed.repeat(self.num_envs, 1)
             # Stage B: the transport DROP-OUT process. `_dropout_left > 0` means the frames the host
             # is sending are not arriving, so the servo keeps holding its last latched command --
@@ -438,6 +459,13 @@ class PlenTrack2Env(DirectRLEnv):
             self._servo_accel = torch.full(
                 (self.num_envs, 1), _accel if _accel > 0.0 else float("inf"), device=self.device
             )
+            # "physical" servo model state (actuators_hifi.mg90s_physical_step): rotor angle and
+            # speed referred to the output, and the control IC's held duty. Unused by "loop".
+            self._phys = self.cfg.hifi.servo_model == "physical"
+            self._m_theta = self._default_ctrl_joint_pos.clone()
+            self._m_omega = torch.zeros_like(self._m_theta)
+            self._m_duty = torch.zeros_like(self._m_theta)
+            self._phys_substep = 0
 
         # privileged-obs tracking buffers written by the custom EventCfg terms in mdp/events.py
         # (see plen_track2_env_cfg.py). "reset"-mode events (com_displacement, physics_material)
@@ -463,6 +491,18 @@ class PlenTrack2Env(DirectRLEnv):
         self._grav_y_ema = torch.zeros(self.num_envs, device=self.device)
         # low-frequency per-PAIR arm mirror mismatch, for `rew_arm_symmetry_bias` (see _get_rewards)
         self._arm_mismatch_ema = torch.zeros(self.num_envs, len(ARM_MIRROR_PAIRS), device=self.device)
+        # control steps left in which the instantaneous arm terms are waived after an impulse (`arm_push_relax_s`)
+        self._arm_relax_left = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        # seconds the capture point has stayed INSIDE the support polygon, for `rew_step_chatter`
+        # (see _get_rewards). Starts at 0 so the first moments of an episode are never charged.
+        self._cp_calm_s = torch.zeros(self.num_envs, device=self.device)
+        # low-passed dist(xi, S); the raw signal flickers with the sole-edge contact (see _get_rewards)
+        self._cp_dist_ema = torch.zeros(self.num_envs, device=self.device)
+        # optional low-pass on the ankle-minus-hip roll error, for `rew_ankle_hip_flat`
+        self._ah_err_ema = torch.zeros(self.num_envs, 2, device=self.device)
+        # roll-joint indices, right then left, matching `_feet_body_ids_robot`'s order
+        self._hip_roll_ids = [self.robot.find_joints(n)[0][0] for n in ("r_hip_r_thigh", "l_hip_l_thigh")]
+        self._ankle_roll_ids = [self.robot.find_joints(n)[0][0] for n in ("r_ankle_r_foot", "l_ankle_l_foot")]
         self._push_curriculum_scale = float(self.cfg.push_curriculum_start)
 
         self._episode_sums = {
@@ -470,14 +510,16 @@ class PlenTrack2Env(DirectRLEnv):
             for key in [
                 "alive", "forward_progress", "foot_placement",
                 "lin_vel_tracking", "ang_vel_tracking", "base_rotation", "base_height", "lean_bias",
+                "step_chatter", "foot_flat", "ankle_hip_flat",
                 "lin_vel_penalty", "ang_vel_penalty", "feet_air_time", "capture_point",
                 "stance_feet_slip", "feet_distance", "knee_distance",
                 "foot_knee_distance", "joint_velocities", "joint_accelerations",
                 "joint_torques", "action_rate", "action_smoothness", "termination",
                 "arm_default_pose", "arm_symmetry", "arm_symmetry_bias",
-                "arm_swing_abs", "cp_dist_abs", "arm_dev_abs", "arm_asym_abs", "arm_asym_slow",
+                "arm_swing_abs", "cp_dist_abs", "arm_dev_abs", "arm_asym_abs", "arm_asym_slow", "arm_asym_calm",
                 # gait telemetry, NOT rewards -- "is it stepping or is it frozen?"
                 "n_touchdown", "single_support_s", "no_contact_s",
+                "n_touchdown_calm", "calm_s", "foot_tilt_abs", "ankle_hip_err_abs",
             ]
         }
 
@@ -505,6 +547,64 @@ class PlenTrack2Env(DirectRLEnv):
         light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
         light_cfg.func("/World/Light", light_cfg)
 
+    def _update_push_vis(self) -> None:
+        """`push_debug_vis`: red arrow ending at the torso along each impulse's dv, for the GUI.
+
+        Runs before the window is aged, so `_push_window_left == push_recovery_window_steps` marks an
+        impulse applied by the event manager since the previous control step. Primitive shapes, not
+        the Nucleus arrow USD, so it works offline.
+        """
+        if not hasattr(self, "_push_vis"):
+            from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
+
+            red = sim_utils.PreviewSurfaceCfg(diffuse_color=(1.0, 0.0, 0.0))
+            self._push_vis = VisualizationMarkers(VisualizationMarkersCfg(
+                prim_path="/Visuals/PushArrow",
+                markers={
+                    "shaft": sim_utils.CuboidCfg(size=(1.0, 0.012, 0.012), visual_material=red),
+                    "head": sim_utils.ConeCfg(radius=0.022, height=0.045, axis="X", visual_material=red),
+                },
+            ))
+            self._push_vis_dv = torch.zeros(self.num_envs, 3, device=self.device)
+            self._push_vis_left = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+            self._push_vis_torso = self.robot.find_bodies("torso")[0][0]
+
+        new = self._push_window_left == int(self.cfg.push_recovery_window_steps)
+        if new.any():
+            self._push_vis_dv[new] = self._push_force_b[new]
+            self._push_vis_left[new] = int(self.cfg.push_vis_steps)
+            for i in new.nonzero().flatten().tolist()[:4]:
+                dx, dy = self._push_vis_dv[i, 0].item(), self._push_vis_dv[i, 1].item()
+                ang = math.degrees(math.atan2(dy, dx))
+                print(f"[PUSH] env {i}: |dv| {math.hypot(dx, dy):.3f} m/s  dir {ang:+5.0f} deg "
+                      f"(0 = forward +x, +90 = robot's left)  scale {self._push_curriculum_scale:.2f}")
+
+        shown = self._push_vis_left > 0
+        self._push_vis_left = torch.clamp(self._push_vis_left - 1, min=0)
+        dv = self._push_vis_dv[:, :2]
+        mag = torch.linalg.norm(dv, dim=1).clamp(min=1e-6)
+        u = torch.zeros(self.num_envs, 3, device=self.device)
+        u[:, :2] = dv / mag.unsqueeze(1)
+        length = (mag * float(self.cfg.push_vis_m_per_mps)).clamp(min=0.03)
+        tip = self.robot.data.body_pos_w[:, self._push_vis_torso].clone()
+        tip = tip - u * 0.04  # stop just short of the torso surface
+        tail = tip - u * length.unsqueeze(1)
+        yaw = torch.atan2(u[:, 1], u[:, 0])
+        quat = torch.stack(
+            (torch.cos(yaw / 2), torch.zeros_like(yaw), torch.zeros_like(yaw), torch.sin(yaw / 2)), dim=1
+        )
+        hide = torch.tensor([0.0, 0.0, -10.0], device=self.device)
+        shaft_pos = torch.where(shown.unsqueeze(1), (tip + tail) / 2, hide)
+        head_pos = torch.where(shown.unsqueeze(1), tip, hide)
+        ones = torch.ones_like(length)
+        shaft_scale = torch.stack((length, ones, ones), dim=1)
+        self._push_vis.visualize(
+            translations=torch.cat((shaft_pos, head_pos)),
+            orientations=torch.cat((quat, quat)),
+            scales=torch.cat((shaft_scale, torch.ones(self.num_envs, 3, device=self.device))),
+            marker_indices=torch.cat((torch.zeros_like(self._push_vis_left), torch.ones_like(self._push_vis_left))),
+        )
+
     def _tick_push_windows(self) -> None:
         """Age the post-impulse windows, retire finished disturbances, advance the curriculum.
 
@@ -516,6 +616,14 @@ class PlenTrack2Env(DirectRLEnv):
         `push_curriculum_iters` POLICY ITERATIONS, so early training is not spent under a shove it
         cannot yet answer.
         """
+        if self.cfg.push_debug_vis:
+            self._update_push_vis()
+        # arm-penalty waiver: restart on a fresh impulse (same detection as `_update_push_vis`), then age
+        relax_steps = int(round(float(self.cfg.arm_push_relax_s) / float(self.step_dt)))
+        if relax_steps > 0:
+            self._arm_relax_left = torch.clamp(self._arm_relax_left - 1, min=0)
+            fresh = self._push_window_left == int(self.cfg.push_recovery_window_steps)
+            self._arm_relax_left[fresh] = relax_steps
         active = self._push_window_left > 0
         self._push_window_left = torch.clamp(self._push_window_left - 1, min=0)
         just_expired = active & (self._push_window_left == 0)
@@ -679,6 +787,9 @@ class PlenTrack2Env(DirectRLEnv):
                 (self._servo_pos_hist[:, 1:, :], _pos_now.unsqueeze(1)), dim=1
             )
             cmd_seen = self._servo_cmd_hist.gather(1, self._servo_dead_idx.unsqueeze(1)).squeeze(1)
+            if self._phys:
+                self._apply_physical_servo(cmd_seen, _pos_now)
+                return
             pos_seen = self._servo_pos_hist.gather(1, self._servo_fb_idx.unsqueeze(1)).squeeze(1)
             self._servo_ref = apply_mg90s_servo_loop(
                 cmd_seen, pos_seen, self._servo_ref, self.physics_dt,
@@ -694,11 +805,62 @@ class PlenTrack2Env(DirectRLEnv):
             self._servo_target = apply_backlash_play(
                 self._servo_ref, self._servo_target, self._deadband_rad
             )
+            pd_target = self._servo_target
+            if bool((self._output_play > 0.0).any()):
+                # output-side play: inside +-play of the target the spring term is zero, so a load
+                # moves the joint freely (see `Mg90sHiFiCfg.output_play_rad`)
+                pd_target = self._servo_target + torch.maximum(
+                    torch.minimum(_pos_now - self._servo_target, self._output_play), -self._output_play
+                )
+            self.robot.set_joint_position_target(pd_target, joint_ids=self._ctrl_dof_idx)
+            return
         else:
             self._servo_target = apply_mg90s_proxy(
                 self._processed_joint_pos, self._servo_target, self.physics_dt, self.cfg.actuator_proxy
             )
         self.robot.set_joint_position_target(self._servo_target, joint_ids=self._ctrl_dof_idx)
+
+    def _apply_physical_servo(self, cmd_seen: torch.Tensor, pos_now: torch.Tensor) -> None:
+        """`servo_model == "physical"`: torque from `mg90s_physical_step`, applied as joint effort.
+
+        The robot's actuators are zero-gain IdealPD in this mode (assets_track2 `*_CFG_PHYS`), so the
+        effort target IS the applied torque, clipped only at the actuator's effort limit. Battery
+        sag (`torque_derate`) still reaches the motor: its stall torque is scaled by the same factor
+        the DR term applied to that actuator's effort limit.
+        """
+        hifi = self.cfg.hifi
+        if not hasattr(self, "_phys_stall"):
+            self._phys_stall = torch.full_like(self._m_theta, float(hifi.saturation_effort))
+            self._phys_ctrl_pos = {}
+            ctrl = self._ctrl_dof_idx.tolist() if torch.is_tensor(self._ctrl_dof_idx) else list(self._ctrl_dof_idx)
+            for name, act in self.robot.actuators.items():
+                ji = act.joint_indices.tolist() if torch.is_tensor(act.joint_indices) else list(range(self.robot.num_joints))
+                self._phys_ctrl_pos[name] = [(k, ctrl.index(j)) for k, j in enumerate(ji) if j in ctrl]
+        for name, act in self.robot.actuators.items():
+            nom = getattr(act, "_t2_nominal_effort_limit", None)
+            if nom is None:
+                continue
+            ratio = act.effort_limit / nom
+            for k, c in self._phys_ctrl_pos[name]:
+                self._phys_stall[:, c] = float(hifi.saturation_effort) * ratio[:, k]
+        # per-env speed DR rides on the bench speed draw; the unit itself is the datasheet motor
+        omega0 = hifi.phys_no_load_speed_rad_s * (self._servo_speed / self._bench_speed)
+        pband = hifi.phys_pband_rad if hifi.phys_pband_rad > 0.0 else omega0 / hifi.phys_bandwidth_1_s
+        latch = (self._phys_substep % max(int(hifi.phys_frame_steps), 1)) == 0
+        self._phys_substep += 1
+        qd = self.robot.data.joint_vel[:, self._ctrl_dof_idx]
+        tau, self._m_theta, self._m_omega, self._m_duty = mg90s_physical_step(
+            pos_now, qd, cmd_seen, self._m_theta, self._m_omega, self._m_duty, latch,
+            stall=self._phys_stall, omega0=omega0, pband=pband,
+            deadband=self._servo_err_deadband, play=self._deadband_rad * hifi.phys_play_scale,
+            k_gear=hifi.phys_gear_stiffness, c_gear=hifi.phys_gear_damping,
+            j_motor=hifi.phys_motor_inertia, friction=hifi.phys_motor_friction,
+            dt=self.physics_dt, n_sub=int(hifi.phys_inner_substeps), kv=hifi.phys_vel_feedback_s,
+        )
+        tau = tau - hifi.phys_output_friction * torch.tanh(qd / 0.05)
+        # keep `_servo_target` meaningful for anything that reads it: the motor-side position
+        self._servo_target = self._m_theta
+        self.robot.set_joint_effort_target(tau, joint_ids=self._ctrl_dof_idx)
 
     def _uniform_noise(self, width: int, scale: float) -> torch.Tensor:
         """Table II convention: additive noise ~ U(-scale, scale)."""
@@ -928,7 +1090,7 @@ class PlenTrack2Env(DirectRLEnv):
             self.robot.data.body_link_pos_w[:, self._feet_body_ids_robot, :],
             self.robot.data.body_link_quat_w[:, self._feet_body_ids_robot, :],
             self._cp_sole_centers,
-            capture_point.SOLE_HALF_EXTENT,
+            self._cp_sole_half_extent,
         )
         cp_out = capture_point.capture_point_distance(
             com_pos_w, com_vel_w, sole_corners_w, actual_contact, self._cp_dirs,
@@ -1005,8 +1167,12 @@ class PlenTrack2Env(DirectRLEnv):
             + self._arm_mirror_sign.unsqueeze(0) * joint_pos_rel[:, self._arm_mirror_l]
         )                                                                  # (N, 2)
         arm_mismatch_sq = torch.sum(torch.square(arm_mismatch), dim=1)     # (N,)
-        r_arm_default_pose = arm_dev_sq * cfg.rew_arm_default_pose * dt
-        r_arm_symmetry = arm_mismatch_sq * cfg.rew_arm_symmetry * dt
+        # 2026-11-09: both instantaneous arm terms are WAIVED for `arm_push_relax_s` after each impulse,
+        # so the arms stay free to help a catch step and only a lopsided pose in calm standing pays.
+        # With `arm_push_relax_s = 0` the mask is all ones and nothing changes.
+        arm_calm = (self._arm_relax_left == 0).float()
+        r_arm_default_pose = arm_dev_sq * cfg.rew_arm_default_pose * dt * arm_calm
+        r_arm_symmetry = arm_mismatch_sq * cfg.rew_arm_symmetry * dt * arm_calm
         # LOW-PASSED mismatch (2026-08-09), the same construction as `lean_bias` and for the same
         # reason: the instantaneous term above cannot tell a permanently lopsided arm from an arm
         # helping a catch step, and measured, taxing both relocated the asymmetry into the torso.
@@ -1056,6 +1222,7 @@ class PlenTrack2Env(DirectRLEnv):
         # separate only when the arms move TOGETHER (deviation grows, mismatch stays ~0).
         self._episode_sums["arm_dev_abs"] += arm_dev_sq * dt
         self._episode_sums["arm_asym_abs"] += arm_mismatch_sq * dt
+        self._episode_sums["arm_asym_calm"] += arm_mismatch_sq * dt * arm_calm
         # the LOW-PASSED mismatch, telemetry only: this is the PERSISTENT part, so a run whose arms
         # swing symmetrically reads ~0 here while `arm_asym_abs` above still moves.
         self._episode_sums["arm_asym_slow"] += torch.sum(torch.square(self._arm_mismatch_ema), dim=1) * dt
@@ -1077,6 +1244,141 @@ class PlenTrack2Env(DirectRLEnv):
         self._episode_sums["single_support_s"] += (contact_n == 1).float() * dt
         self._episode_sums["no_contact_s"] += (contact_n == 0).float() * dt
 
+        # -- flat feet, JOINT SPACE: the ankle over-rolls its own hip by 4.5-5.8 deg --
+        #
+        # This is the third attempt at the mincing and the first one aimed at a quantity the policy
+        # cannot game. The first two failed for measured reasons (2026-09-06):
+        #   `rew_step_chatter`  its gate read the contact sensor's 28 Hz sole-edge flicker rather
+        #                       than the robot's state, and charged 0.5 % of touchdowns.
+        #   `rew_foot_flat`     charged `sole tilt x load share`. Because load shares sum to 1, the
+        #                       cheapest answer was not to flatten both soles but to put the weight
+        #                       on whichever sole happened to be flatter. Dose-ordered WORSE:
+        #                       tilt 0.91 -> 2.44 mm, falls 2.1 -> 4.2 %.
+        #
+        # `scripts/track2_foot_flat_reach.py` then settled what is actually reachable, policy-free,
+        # base pinned level, no contact, 546 (hip roll, ankle roll) combinations:
+        #
+        #   at the 92-99 mm stance the policy uses, BOTH soles go exactly flat (0.000 mm tilt)
+        #   when each ankle roll equals its own hip roll -- about -16 deg, nowhere near a limit
+        #
+        # and where the policy actually sits:
+        #
+        #   right  hip -13.51 deg  ankle -17.98 deg   ankle - hip = -4.47 deg
+        #   left   hip +14.60 deg  ankle +20.42 deg   ankle - hip = +5.82 deg
+        #
+        # A 41 mm sole tilted 1 deg lifts a corner 0.72 mm, so 4.5-5.8 deg IS the measured tilt.
+        # The flat stance is reachable and the policy simply does not choose it, which is why a
+        # reward can work here where the previous two could not.
+        #
+        # Charge the joint-space error directly. It has no load share to shift onto, no contact
+        # state to flicker, and no way to dodge by lifting a foot -- the joints are commanded
+        # whether the foot is down or not. Deviations are taken from the DEFAULT pose so the term
+        # means the same thing if that pose ever changes.
+        #
+        # `ankle_hip_flat_tau_s` > 0 low-passes the error first, the `rew_lean_bias` construction,
+        # which would charge a standing lean in full while nearly exempting a transient. Left at 0
+        # (no filter) by default because the error being chased IS the standing posture; the knob is
+        # there so the next attempt does not need a code change. Weight 0.0 by default.
+        jp_dev = self.robot.data.joint_pos - self.robot.data.default_joint_pos
+        ah_err = torch.stack(
+            [jp_dev[:, self._ankle_roll_ids[k]] - jp_dev[:, self._hip_roll_ids[k]] for k in (0, 1)],
+            dim=1,
+        )                                                        # (N, 2) rad, 0 = that sole is flat
+        if float(cfg.ankle_hip_flat_tau_s) > 0.0:
+            a_ah = float(self.step_dt) / float(cfg.ankle_hip_flat_tau_s)
+            self._ah_err_ema = (1.0 - a_ah) * self._ah_err_ema + a_ah * ah_err
+            ah_used = self._ah_err_ema
+        else:
+            ah_used = ah_err
+        r_ankle_hip_flat = torch.square(ah_used).sum(dim=1) * cfg.rew_ankle_hip_flat * dt
+        self._episode_sums["ankle_hip_err_abs"] += ah_err.abs().sum(dim=1) * dt
+
+        # -- flat feet: the robot stands on the INNER EDGES of its soles --
+        #
+        # MEASURED 2026-09-06, `scripts/track2_stance_diag.py` on the mass-corrected champion:
+        #   sole corners actually within 1.5 mm of the ground, of 8:  med 3.0  (8 = both feet flat)
+        #   left LATERAL tilt med -4.28 mm, right +3.27 mm across the 41 mm sole width  (~6-7 deg)
+        #   support width MODEL 130.9 mm vs TRUE (touching only) 121.2 mm
+        #   16.9 % of steps: the MODEL polygon says dist(xi,S) = 0 while the TRUE one says > 0
+        #
+        # That last line is why this matters beyond cosmetics. `rew_capture_point` is computed on
+        # the whole sole rectangle, so for one step in six it tells the policy it is stable when it
+        # is not. A robot rewarded for a stability it does not have learns a stance it cannot hold,
+        # and then has to keep stepping to survive -- which is exactly the 「一直在不斷調平衡」 the
+        # operator reported, and the 1.45 debounced touchdowns/s measured with NOBODY pushing it.
+        #
+        # Penalise the tilt (highest corner - lowest corner) of each sole, WEIGHTED BY ITS LOAD
+        # SHARE. The weighting is the part that matters: charging only feet "in contact" would let
+        # the policy dodge the whole term by lifting a foot, which would make the mincing worse.
+        # With load-share weights the total charge is invariant to lifting -- picking one foot up
+        # simply moves the other foot's share to 1.0.
+        #
+        # Linear, not squared: the quantity is ~5 mm and squaring it would need an absurd weight.
+        # Weight 0.0 by default. See `rew_foot_flat`.
+        corner_z = sole_corners_w[..., 2]                                   # (N, F, 4)
+        foot_tilt = corner_z.amax(dim=2) - corner_z.amin(dim=2)             # (N, F), metres
+        fz = self.contact_sensor.data.net_forces_w[:, self._feet_body_ids, 2].clamp(min=0.0)
+        load_share = fz / fz.sum(dim=1, keepdim=True).clamp(min=1e-6)
+        r_foot_flat = (foot_tilt * load_share).sum(dim=1) * cfg.rew_foot_flat * dt
+        self._episode_sums["foot_tilt_abs"] += (foot_tilt * load_share).sum(dim=1) * dt
+
+        # -- step chatter: price the steps it did NOT need, leave the catch step free --
+        #
+        # Operator, watching the GUI on 2026-09-06: 「站著的時候很抖，感覺是一直在不斷調平衡」and
+        # 「會接但大部分都失敗」. Measured alongside it: 171 lift-offs per minute against the 356 g
+        # robot's 120. The robot minces continuously instead of standing still.
+        #
+        # Two knobs were already tried against this on 2026-09-05 and BOTH failed, in instructive
+        # ways (`logs/stages/2026-09-05_jv_dose_response/`):
+        #   `rew_joint_velocities` 20x   joints slow down but touchdowns/s go UP 2.05 -> 2.24 --
+        #                                penalising speed makes it trade one big motion for many
+        #                                small ones, which is the direction we do not want.
+        #   `rew_joint_velocities` 50x   deletes the catch step outright (99.9 % fine unpushed,
+        #                                collapses the moment it is pushed). Same shape as
+        #                                `rew_base_rotation` -60 back in August.
+        #   `rew_action_smoothness` 5x   halves the oscillation and buys +4.9 survival points, but
+        #                                the touchdown FREQUENCY does not move at all.
+        #
+        # Every one of those prices the MOTION. The thing that is actually unwanted is not motion,
+        # it is a touchdown taken when no touchdown was called for -- and this environment already
+        # computes the quantity that tells the two apart. `cp_out["dist"]` is how far the capture
+        # point lies OUTSIDE the support polygon: zero while the robot can hold its stance, positive
+        # exactly when stepping is the correct answer.
+        #
+        # So charge a touchdown only when the robot has been demonstrably balanced for a while.
+        # `_cp_calm_s` counts seconds since the capture point was last outside; the charge applies
+        # only above `step_chatter_calm_s`. A catch step is preceded by an excursion, so its calm
+        # counter is 0 and it is FREE -- this term cannot do what the 50x velocity penalty did.
+        # The lag matters: measuring at the touchdown instant would read `dist` AFTER the new foot
+        # has already enlarged the polygon, i.e. it would charge precisely the steps that worked.
+        #
+        # Not dt-scaled: a touchdown is an event, like `termination`, not a rate.
+        # Weight 0.0 by default, so the term exists and is measurable without changing any run.
+        # MEASURED 2026-09-06 with `scripts/track2_chatter_probe.py`, and it broke the first cut of
+        # this gate: the capture point is inside the polygon 70.9 % of the time yet is NEVER inside
+        # it for 0.30 CONTINUOUS seconds (calm fraction 0.00 %). The polygon itself flickers -- the
+        # feet rest on one sole edge and register ~28 raw first-contacts per second, so every edge
+        # lift shrinks the support polygon, pops `dist` over the threshold, and zeroes the counter.
+        # The gate was reading the contact sensor's chatter, not the robot's state, and the term
+        # charged 0.5 % of touchdowns and moved nothing at either dose (-0.2, -1.0).
+        #
+        # Low-pass `dist` first, the same construction `rew_lean_bias` uses. tau is short (0.15 s
+        # default) so a REAL excursion -- they peak at 35-46 mm against a 5 mm threshold -- still
+        # crosses within about one time constant, while sole-edge flicker averages out.
+        a_cp = float(self.step_dt) / max(1e-6, float(cfg.step_chatter_tau_s))
+        self._cp_dist_ema = (1.0 - a_cp) * self._cp_dist_ema + a_cp * cp_out["dist"]
+        cp_settled = self._cp_dist_ema <= cfg.step_chatter_cp_threshold
+        self._cp_calm_s = torch.where(
+            cp_settled, self._cp_calm_s + dt, torch.zeros_like(self._cp_calm_s)
+        )
+        calm_gate = (self._cp_calm_s > cfg.step_chatter_calm_s).float()
+        chatter_n = first_contact.float().sum(dim=1) * calm_gate
+        r_step_chatter = chatter_n * cfg.rew_step_chatter
+        # telemetry: how many of the touchdowns were the unnecessary kind, and how long it spends
+        # balanced at all. `n_touchdown_calm / n_touchdown` is the fraction this term is aimed at.
+        self._episode_sums["n_touchdown_calm"] += chatter_n
+        self._episode_sums["calm_s"] += calm_gate * dt
+
         # -- termination (not dt-scaled: one-time penalty, not a rate) --
         r_termination = self.reset_terminated.float() * cfg.rew_termination
 
@@ -1087,6 +1389,9 @@ class PlenTrack2Env(DirectRLEnv):
             "ang_vel_tracking": r_ang_vel_tracking,
             "base_rotation": r_base_rotation,
             "lean_bias": r_lean_bias,
+            "step_chatter": r_step_chatter,
+            "foot_flat": r_foot_flat,
+            "ankle_hip_flat": r_ankle_hip_flat,
             "base_height": r_base_height,
             "lin_vel_penalty": r_lin_vel_penalty,
             "ang_vel_penalty": r_ang_vel_penalty,
@@ -1146,6 +1451,10 @@ class PlenTrack2Env(DirectRLEnv):
         # together, so a fresh episode never inherits a stale impulse.
         self._grav_y_ema[env_ids] = 0.0
         self._arm_mismatch_ema[env_ids] = 0.0
+        self._arm_relax_left[env_ids] = 0
+        self._cp_calm_s[env_ids] = 0.0
+        self._cp_dist_ema[env_ids] = 0.0
+        self._ah_err_ema[env_ids] = 0.0
         self._push_window_left[env_ids] = 0
         self._push_force_b[env_ids] = 0.0
         self._push_torque_b[env_ids] = 0.0
@@ -1209,6 +1518,9 @@ class PlenTrack2Env(DirectRLEnv):
             self._servo_pos_hist[env_ids] = self._default_ctrl_joint_pos[env_ids].unsqueeze(1)
             self._servo_ref[env_ids] = self._default_ctrl_joint_pos[env_ids]
             self._servo_rate[env_ids] = 0.0
+            self._m_theta[env_ids] = self._default_ctrl_joint_pos[env_ids]
+            self._m_omega[env_ids] = 0.0
+            self._m_duty[env_ids] = 0.0
 
         # per-env adaptive command curriculum (Legged-Gym style): an env that survives its full
         # episode earns a wider command range next episode; an env that falls gets it narrowed.

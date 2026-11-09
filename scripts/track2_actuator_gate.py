@@ -292,6 +292,8 @@ parser.add_argument(
 parser.add_argument("--settle_s", type=float, default=1.2, help="quiet time before REST/STEP.")
 parser.add_argument("--gui", action="store_true", default=False)
 parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--hifi", type=str, default="",
+                    help="servo-model overrides, e.g. 'phys_motor_inertia=3e-4,phys_bandwidth_1_s=30'")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 args_cli.headless = not args_cli.gui
@@ -397,8 +399,16 @@ def main() -> int:
     cfg_cls = {
         "PLEN-Track2-Flat-HiFi-v0": t2cfg.PlenTrack2HiFiEnvCfg,
         "PLEN-Track2-Flat-v0": t2cfg.PlenTrack2EnvCfg,
+        "PLEN-Track3-Stand-MassFix-v0": t2cfg.PlenTrack3StandMassFixEnvCfg,
+        "PLEN-Track3-Stand-MassFix-Phys-v0": t2cfg.PlenTrack3StandMassFixPhysEnvCfg,
     }[args_cli.task]
     cfg = cfg_cls()
+    if args_cli.hifi:
+        import dataclasses
+
+        kv = dict(item.split("=") for item in args_cli.hifi.split(","))
+        cfg.hifi = dataclasses.replace(cfg.hifi, **{k: type(getattr(cfg.hifi, k))(v) for k, v in kv.items()})
+        print(f"[GATE] hifi overrides: {kv}")
     cfg.scene.num_envs = args_cli.num_envs
     cfg.sim.device = args_cli.device
     cfg.seed = args_cli.seed

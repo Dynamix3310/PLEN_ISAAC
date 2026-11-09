@@ -85,3 +85,25 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
             target_hidden_dims=[256, 128],
         ),
     )
+
+
+# -- Symmetric data augmentation (2026-11-09) -------------------------------------------------------
+# Katayama et al. Sec. III-C: every PPO batch is trained together with its left/right mirror image.
+# The maps were measured, not assumed -- see ../symmetry.py. Valid only for the 40/100-wide
+# no-pot observation (Track 3).
+from isaaclab_rl.rsl_rl import RslRlSymmetryCfg  # noqa: E402
+
+from ..symmetry import mirror_augmentation  # noqa: E402
+
+
+@configclass
+class PPOSymRunnerCfg(PPORunnerCfg):
+    # Augmentation alone did NOT work from a lopsided warm start (2026-11-09): the mirrored samples
+    # reuse the ORIGINAL sample's old log-prob, so for an asymmetric policy their PPO ratio sits far
+    # from 1, gets clipped, and contributes no gradient. The logged mirror loss climbed 1.95 -> 4.38
+    # in 300 iterations. The explicit mirror loss pulls the mean action symmetric directly.
+    def __post_init__(self):
+        self.algorithm.symmetry_cfg = RslRlSymmetryCfg(
+            use_data_augmentation=True, use_mirror_loss=True, mirror_loss_coeff=0.5,
+            data_augmentation_func=mirror_augmentation,
+        )

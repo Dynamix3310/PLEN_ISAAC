@@ -250,3 +250,219 @@ gym.register(
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
     },
 )
+
+
+# MASS-CORRECTED ROBOT, WITH THE CoM RANDOMISATION BUG FIXED (2026-09-06).
+#
+# `randomize_com_and_track` -- and the stock IsaacLab function it copies -- adds its sample to the
+# CURRENT centre of mass, and nothing ever restores the default, so at `mode="reset"` the CoM
+# random-walks for the whole run instead of being drawn fresh per episode. Measured with
+# `scripts/track2_com_drift_probe.py`: pinned at +10 mm it read +60 mm after six resets.
+#
+# This task is `PLEN-Track3-Stand-Mass-v0` with that one defect fixed and NOTHING else changed, so
+# the pair is a one-variable test of whether the mass-corrected robot's collapse was the mass or
+# the bug. The other tasks deliberately keep the old behaviour so archived numbers stay
+# reproducible.
+gym.register(
+    id="PLEN-Track3-Stand-MassFix-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandMassFixEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
+    },
+)
+
+
+# MASS-CORRECTED ROBOT, BUG FIXED, FORE-AFT CoM BAND WIDENED 3x (2026-09-06).
+# `PLEN-Track3-Stand-MassFix-v0` with `com_range_x` +-0.0186 -> +-0.0558 (whole-body +-8 -> +-24 mm)
+# and nothing else changed. See the cfg docstring for the two reasons.
+gym.register(
+    id="PLEN-Track3-Stand-MassWide-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandMassWideEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
+    },
+)
+
+
+# WIDE DEFAULT STANCE (2026-09-07). `PLEN-Track3-Stand-MassFix-v0` with the default pose splayed
+# 21 deg at both hip rolls and both ankle rolls, and the spawn height lowered to match. Nothing
+# else changes.
+#
+# The reward route to the mincing is exhausted: three terms, three failures, the last one by
+# flattening the soles perfectly and making the stepping 56 % worse. What has never been tried is
+# giving the robot a support polygon big enough to stand still inside -- the capture point is
+# inside the current one only 2-18 % of the time with nobody pushing. Kinematics says the wider
+# stance is free: both soles stay perfectly flat out to a 139 mm sole-centre separation and the
+# ankles never approach a limit (`scripts/track2_foot_flat_reach.py`, 2026-09-07).
+#
+# RUN IT WITH `env.rew_ankle_hip_flat=-40.0` -- that is the champion recipe, and the cfg default is
+# still 0.0 so that no archived checkpoint changes meaning. Omitting it trains something else.
+gym.register(
+    id="PLEN-Track3-Stand-Wide-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandWideEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
+    },
+)
+
+
+# WIDE STANCE + FORE-AFT-WEIGHTED PUSH (2026-09-07). The wide stance made sideways shoves
+# survivable without a step (0.702 m/s absorbed against 0.360 forward and 0.189 backward), so under
+# the stock isotropic impulse the catch step stopped being exercised -- the operator saw it look
+# absent at the trained ceiling while the POOLED survival number rose. `push_axis_scale` weights
+# the impulse (1.4, 0.6) so the pressure lands where the polygon has no room.
+gym.register(
+    id="PLEN-Track3-Stand-WideFA-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandWideFAEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
+    },
+)
+
+
+# THE SAME, ON 20 MM LONGER SOLES (all of the extra length at the BACK). Fore-aft depth is the one
+# axis a stance change cannot buy; backward margin 21.6 -> 41.6 mm, absorbable backward velocity
+# 0.189 -> 0.363 m/s. Needs `usd_real/plen_m_longsole/plen_m_longsole.usd`, converted from
+# `real_urdf/plen_real_m_longsole.urdf` -- the USD carries the physics, `sole_extra_back_m` tells
+# the capture-point reward the same thing, and BOTH must be set or the run means nothing.
+gym.register(
+    id="PLEN-Track3-Stand-WideLong-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandWideLongEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
+    },
+)
+
+
+gym.register(
+    id="PLEN-Track3-Stand-WideFALong-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandWideFALongEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
+    },
+)
+
+
+# 19 DEG INSTEAD OF 21 (2026-09-07 evening). The operator watched `wide21` -- which won every
+# scalar -- and refused it: 「站姿還是太開，可能要改 +-19 度再訓一趟」 (still too splayed; try +-19).
+# 19 deg gives 107.87 mm of sole-centre separation against 113.63, keeps both soles exactly flat,
+# keeps 79 % of the CoM drop, and hands 8.14 deg of hip-roll headroom back to the catch step instead
+# of 6.14. Geometry verified without the simulator by `scripts/track2_wide_stance_fk.py`, which
+# reproduces all 16 published wide-stance values first.
+#
+# RUN IT WITH `env.rew_ankle_hip_flat=-40.0`, and compare against
+# `2026-09-07_14-40-30_wide21/model_2499` at the same seed and iteration count.
+gym.register(
+    id="PLEN-Track3-Stand-Wide19-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandWide19EnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
+    },
+)
+
+
+# 19 deg ON THE LONGER SOLE. Only worth running if the long sole survives its own comparison
+# against `PLEN-Track3-Stand-Wide-v0`; otherwise `PLEN-Track3-Stand-Wide19-v0` is the run to do.
+gym.register(
+    id="PLEN-Track3-Stand-Wide19Long-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandWide19LongEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="PLEN-Track3-Stand-MassFix-Phys-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandMassFixPhysEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="PLEN-Track3-Stand-Wide19-Phys-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandWide19PhysEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
+    },
+)
+
+# Track 3 stages 2 and 3 (the main line's three-stage pipeline on the Track 3 observation).
+gym.register(
+    id="PLEN-Track3-Stand-Wide19-Phys-Distill-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandWide19PhysDistillEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_tcn_cfg:Track3DistillRunnerCfg",
+    },
+)
+
+gym.register(
+    id="PLEN-Track3-Stand-Wide19-Phys-StudentFT-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandWide19PhysStudentFTEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_tcn_cfg:Track3StudentFTRunnerCfg",
+    },
+)
+
+gym.register(
+    id="PLEN-Track3-Stand-Wide19-Phys-StudentFT-Arm-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandWide19PhysStudentFTArmEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_tcn_cfg:Track3StudentFTRunnerCfg",
+    },
+)
+
+# -- Track 3 with arms locked + symmetric augmentation, all three stages (2026-11-09) --
+gym.register(
+    id="PLEN-Track3-Stand-Wide19-Phys-Sym-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandWide19PhysSymEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPOSymRunnerCfg",
+    },
+)
+gym.register(
+    id="PLEN-Track3-Stand-Wide19-Phys-Sym-Distill-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandWide19PhysSymDistillEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_tcn_cfg:Track3DistillRunnerCfg",
+    },
+)
+gym.register(
+    id="PLEN-Track3-Stand-Wide19-Phys-Sym-StudentFT-v0",
+    entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:PlenTrack3StandWide19PhysSymStudentFTEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_tcn_cfg:Track3StudentFTSymRunnerCfg",
+    },
+)

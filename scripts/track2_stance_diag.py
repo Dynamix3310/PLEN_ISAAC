@@ -62,6 +62,8 @@ import torch  # noqa: E402
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper  # noqa: E402
 from rsl_rl.runners import OnPolicyRunner  # noqa: E402
 
+import importlib  # noqa: E402
+
 import PLEN_ISSAC.tasks  # noqa: F401,E402
 from PLEN_ISSAC.tasks.direct.plen_track2 import capture_point as cp  # noqa: E402
 from PLEN_ISSAC.tasks.direct.plen_track2 import plen_track2_env_cfg as t2cfg  # noqa: E402
@@ -76,7 +78,12 @@ def pct(t: torch.Tensor, q: float) -> float:
 
 def main() -> int:
     ckpt = Path(args_cli.checkpoint).resolve()
-    cfg = t2cfg.PlenTrack2StandEnvCfg()
+    # `--task` was accepted but IGNORED here: the cfg was hard-coded to PlenTrack2StandEnvCfg, so
+    # the env was always built with Track 2's observation (72) whatever task was named, and a
+    # Track 3 checkpoint (40) simply failed to load. That is mistake #3 on this project's own list
+    # ("--task ignored when building the cfg"). Resolve it from the registry, as the other probes do.
+    _mod, _cls = gym.spec(args_cli.task).kwargs["env_cfg_entry_point"].split(":")
+    cfg = getattr(importlib.import_module(_mod), _cls)()
 
     import re
     m = re.search(r"model_(\d+)\.pt$", ckpt.name)
@@ -219,6 +226,14 @@ def main() -> int:
             active = live
 
     R = {k: torch.cat(v) for k, v in rec.items()}
+    # Read the two body constants off the robot rather than hard-coding them: this script carried
+    # 0.3564 kg and a 0.145 m CoM height, both from the 356 g description, and silently reported
+    # them for the 800 g one (2026-09-06).
+    _m = e.robot.root_physx_view.get_masses()[0]
+    R["total_mass_kg"] = float(_m.sum())
+    _com_w = e.robot.data.body_com_pos_w[0].cpu()          # per-link CoM, already in world
+    _com_z = float((_com_w[:, 2] * _m).sum() / _m.sum())
+    R["com_height_m"] = _com_z - float(e.scene.env_origins[0, 2].cpu())
     mm = 1000.0
 
     print("\n=== 1. STANCE AND SUPPORT POLYGON (what the policy actually learned) ===")
@@ -229,7 +244,11 @@ def main() -> int:
     print(f"  support width, TRUE  (touching)    med {pct(R['sup_true_w'],.5)*mm:7.1f} mm "
           f"-> half-width {pct(R['sup_true_w'],.5)*mm/2:6.1f} mm")
     hw = pct(R["sup_true_w"], .5) / 2.0
-    omega = math.sqrt(9.81 / 0.145)
+    # omega = sqrt(g / CoM height). This was hard-coded to 0.145 m -- the 356 g robot's CoM height.
+    # The mass-corrected description sits at 0.1323 m, which moves omega 8.226 -> 8.612 and the
+    # threshold below by about 5 %. Read it from the robot instead of assuming it (2026-09-06).
+    omega = math.sqrt(9.81 / max(1e-6, R["com_height_m"]))
+    print(f"  CoM height {R['com_height_m'] * 1000:.1f} mm -> omega {omega:.3f} rad/s")
     print(f"  => dv needed to push xi OUT of the TRUE polygon: {hw * omega:.3f} m/s")
     print(f"     (trained ceiling here is dv {scale * peak_dv:.3f}; configured max is {peak_dv:.3f})")
 
@@ -257,13 +276,15 @@ def main() -> int:
           f"(8 = both feet flat, 4 = two edges, 2 = one edge)")
 
     print("\n=== 3. CONTACT FORCE -- real bounce or threshold artefact? ===")
-    total_w = 0.3564 * 9.81
+    # Was hard-coded 0.3564 kg -- the 356 g robot. This one weighs what its description says.
+    total_w = R["total_mass_kg"] * 9.81
     for side, key in (("left", "fz_l"), ("right", "fz_r")):
         f = R[key]
         below = float((f <= 0.1).float().mean()) * 100
         print(f"  {side:5s} Fz [N]  p01 {pct(f,.01):7.3f}  med {pct(f,.5):7.3f}  p99 {pct(f,.99):7.3f}"
               f"   below the 0.1 N contact test {below:5.1f} % of steps")
-    print(f"  body weight is {total_w:.2f} N, so the 0.1 N test trips at "
+    print(f"  body weight is {total_w:.2f} N ({R['total_mass_kg'] * 1000:.0f} g), "
+          f"so the 0.1 N test trips at "
           f"{0.1/total_w*100:.1f} % of body weight")
 
     print("\n=== 4. HOW WRONG IS THE SUPPORT MODEL? ===")

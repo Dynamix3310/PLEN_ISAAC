@@ -34,7 +34,18 @@ from isaaclab.utils import configclass
 from ..plen_issac.actuators import Mg90sProxyCfg
 from . import mdp as plen_mdp
 from .actuators_hifi import MG90S_PARAMS, Mg90sHiFiCfg
-from .assets_track2 import PLEN_CFG, PLEN_CFG_HIFI, PLEN_M_CFG_HIFI
+from .assets_track2 import (
+    PLEN_CFG,
+    PLEN_CFG_HIFI,
+    PLEN_M_CFG_HIFI,
+    PLEN_M_LONG_WIDE19_CFG_HIFI,
+    PLEN_M_LONG_WIDE_CFG_HIFI,
+    PLEN_M_WIDE19_CFG_HIFI,
+    PLEN_M_CFG_PHYS,
+    PLEN_M_WIDE19_CFG_PHYS,
+    PLEN_M_WIDE_CFG_HIFI,
+    PLEN_TRACK2_LONGSOLE_EXTRA_M,
+)
 
 # -- The 16-DOF action order, FROZEN for the life of Track 2 (it is the deploy contract that goes
 # into the Stage E deploy contract v3). action[0:12] = legs, exactly the main line's order;
@@ -331,6 +342,34 @@ class PlenTrack2EnvCfg(DirectRLEnvCfg):
     # the alive stream's 4.0/s -- 27 %, i.e. genuinely expensive -- while the same 12 deg held for
     # 0.3 s costs about 0.6 %.
     rew_lean_bias = 0.0
+
+    # STEP CHATTER (2026-09-06). Charges a foot touchdown ONLY when the capture point has stayed
+    # inside the support polygon for `step_chatter_calm_s` -- i.e. when the robot demonstrably did
+    # not need to step. A catch step is preceded by a capture-point excursion, so its calm counter
+    # is zero and it costs nothing; this cannot delete the catch step the way `rew_joint_velocities`
+    # at 50x did. Aimed at the operator's 2026-09-06 GUI verdict 「站著的時候很抖，感覺是一直在不斷
+    # 調平衡」 and at the measured 171 lift-offs/min. Weight 0.0 by default. See `_get_rewards`.
+    # FLAT FEET (2026-09-06). The champion stands on ~3 of its 8 sole corners, tilted 6-7 deg onto
+    # the inner edges, and for 16.9 % of steps that makes `rew_capture_point` report a stability the
+    # robot does not have. Penalises sole tilt weighted by each foot's LOAD SHARE, so it cannot be
+    # dodged by lifting a foot. Weight 0.0 by default. See `_get_rewards`.
+    rew_foot_flat = 0.0
+
+    # FLAT FEET IN JOINT SPACE (2026-09-06, third attempt). The kinematic sweep says both soles go
+    # exactly flat when each ankle roll equals its own hip roll, at every stance width this robot
+    # uses and nowhere near a joint limit; the policy instead over-rolls each ankle by 4.5-5.8 deg,
+    # which IS the measured sole tilt. Charges that joint-space error, which has no load share to
+    # shift onto and no contact state to flicker -- the two things that killed the first two
+    # attempts. Weight 0.0 by default. See `_get_rewards`.
+    rew_ankle_hip_flat = 0.0
+    ankle_hip_flat_tau_s = 0.0   # >0 low-passes the error first (the rew_lean_bias construction)
+
+    rew_step_chatter = 0.0
+    step_chatter_cp_threshold = 0.005   # m; capture point this far outside the polygon = "settled"
+    step_chatter_calm_s = 0.30          # s of settled stance before a touchdown starts costing
+    step_chatter_tau_s = 0.15           # low-pass on dist(xi,S); the raw signal flickers at ~28 Hz
+                                        # with the sole edge (measured 2026-09-06). Without it the
+                                        # calm counter never survives a single step.
     lean_bias_tau_s = 2.0
     # -- THE ARMS (2026-08-08). Operator, on the champion's GUI: 「右手還是伸出來，左手則保持原位」.
     # Measured on that checkpoint: `torso_r_shoulder` +735.9 mrad (42.2 deg) against
@@ -379,6 +418,9 @@ class PlenTrack2EnvCfg(DirectRLEnvCfg):
     # same STATIC defect. The whole change is what it stops charging for.
     rew_arm_symmetry_bias = 0.0
     arm_symmetry_tau_s = 2.0
+    # seconds after each push impulse during which `rew_arm_default_pose` and `rew_arm_symmetry` are
+    # waived (2026-11-09). 0 = never waived, the original behaviour.
+    arm_push_relax_s = 0.0
     rew_base_height = -0.2
     rew_lin_vel_penalty = -0.1
     rew_ang_vel_penalty = -0.2
@@ -511,6 +553,17 @@ class PlenTrack2EnvCfg(DirectRLEnvCfg):
     # spend half the wall clock under extreme disturbance and stop any behaviour forming at all.
     push_curriculum_start = 0.3
     push_curriculum_iters = 2000
+    # Per-axis weighting of the impulse, (fore-aft, lateral). (1.0, 1.0) is the stock isotropic
+    # shove and every task above uses it, so no archived checkpoint changes meaning. See
+    # `plen_mdp.push_robot_impulse` for why the knob exists -- a wider stance makes lateral pushes
+    # survivable WITHOUT a catch step, so under an isotropic push the catch step stops being
+    # exercised at all.
+    push_axis_scale: tuple[float, float] = (1.0, 1.0)
+    # Sole rectangle lengthened toward the robot's REAR, metres. 0.0 = the module constants in
+    # `capture_point.py`, i.e. every task predating 2026-09-07. A task that raises this MUST also
+    # point `robot_cfg` at a USD whose collision boxes were lengthened by the same amount --
+    # this number only tells the REWARD how big the foot is, it does not change the physics.
+    sole_extra_back_m: float = 0.0
     # 2026-07-28, Stage A3 -- THE CURRICULUM DIVISOR BUG. The env counts POLICY STEPS
     # (`common_step_counter`); one PPO iteration is `num_steps_per_env` of them. The old code
     # divided by `max_episode_length` (2000) instead: 83x too slow. At 4000 PPO iterations the
@@ -530,6 +583,12 @@ class PlenTrack2EnvCfg(DirectRLEnvCfg):
     # time. The env logs the length in seconds (`Curriculum/push_window_s`) every reset, so the
     # unit can never silently drift again.
     push_recovery_window_steps = 25
+    # GUI aid (2026-11-07): draw each impulse as a red arrow that ENDS at the torso, pointing the way
+    # the robot was shoved, length `push_vis_m_per_mps` x |dv|, held `push_vis_steps` control steps,
+    # and print dv for the first four envs. Off in training; play with `env.push_debug_vis=true`.
+    push_debug_vis: bool = False
+    push_vis_m_per_mps = 0.4
+    push_vis_steps = 60
     # Everything this window used to gate -- the suppressed stride-shape and effort penalties, the
     # reference-deviation reprieve, `rew_push_step`, `rew_push_step_vel`,
     # `push_step_outward_deadzone`, `push_stand_recovery_amp` -- was DELETED in Stage A2. Three
@@ -686,6 +745,7 @@ class PlenTrack2StandEnvCfg(PlenTrack2HiFiEnvCfg):
     def __post_init__(self):
         super().__post_init__()
         self.events.push_robot.params["velocity_range"] = self.push_velocity_range
+        self.events.push_robot.params["axis_scale"] = self.push_axis_scale
     # The command curriculum scales a command that is identically zero, so it can only add
     # confusing telemetry. Frozen at 1.0 so `_cmd_scale` reads as "not in use" rather than
     # wandering on survival like it does in the walking task.
@@ -1092,3 +1152,357 @@ class PlenTrack3StandMassEnvCfg(PlenTrack3StandNoPotEnvCfg):
             "z": self.com_range_yz,
         }
         self.events.add_base_mass.params["mass_distribution_params"] = self.base_mass_range
+
+
+@configclass
+class PlenTrack3StandMassFixEnvCfg(PlenTrack3StandMassEnvCfg):
+    """`PlenTrack3StandMassEnvCfg` with the CoM randomisation accumulation bug removed.
+
+    ONE change against the Mass task, and it is not a tuning knob -- it is a defect fix.
+    `randomize_com_and_track` (copied from stock IsaacLab) does ``current_com += sample`` at
+    ``mode="reset"``, and nothing ever restores the default, so the centre of mass RANDOM-WALKS: a
+    fresh sample is stacked on every reset for the whole run.  `scripts/track2_com_drift_probe.py`
+    measured it on 2026-09-06 -- pinned at +10 mm it read +60 mm after six resets, exactly linear.
+
+    The Mass task is where this stops being academic.  Its band is +-18.6 mm on torso+battery
+    (4.6x the old task's per-reset step in whole-body terms) and its policy fell every 0.9 s during
+    training (mean episode length 45.46), so its environments reset one to two orders of magnitude
+    more often than the 356 g runs did.  Step size times reset count is the walk, and both went up
+    together.  Worse, the loop is self-reinforcing: falling causes a reset, a reset moves the CoM,
+    and a more lopsided robot falls sooner.  A bimodal outcome -- 43 % of episodes dead inside a
+    second, 57 % standing the full 20 s -- is what that mechanism produces.
+
+    Everything else is inherited unchanged: same 800 g URDF, same USD, same rewards, same
+    observation, same band, same `add_base_mass` (which was never affected -- its stock function
+    restores `default_mass` before applying its operation, which is exactly the step the CoM one is
+    missing).  So a run of this task against `2026-09-05_16-36-14_mass` is a one-variable
+    comparison, and it answers whether the mass-corrected robot's failure was the mass or the bug.
+
+    The older tasks keep the buggy function on purpose, so every archived measurement stays
+    reproducible.  Whether to fix them too is the operator's call -- see `TRACK2_HANDOFF.md`.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.events.com_displacement.func = plen_mdp.randomize_com_absolute_and_track
+
+
+@configclass
+class PlenTrack3StandMassWideEnvCfg(PlenTrack3StandMassFixEnvCfg):
+    """`PlenTrack3StandMassFixEnvCfg` with the FORE-AFT CoM band widened 3x. One variable.
+
+    Two reasons, and the second is the solid one.
+
+    1. The 2x2 of 2026-09-06 found that the policy trained under the ACCUMULATING CoM bug scored
+       slightly BETTER than the one trained without it (5.0 % of episodes fell against 7.8 %, both
+       measured on the fixed task).  The bug was, accidentally, enormous domain randomisation.  That
+       is suggestive, not established -- one seed each, and a random walk correlated with failure is
+       not the same thing as a wide i.i.d. band -- so this run tests the deliberate version.
+    2. Tonight's CoM sweep could only interpret 5 of its 7 points: at +6.3 and +14.3 mm whole-body
+       the policy collapsed, but those lie outside the +-8 mm band it trained on, so the collapse
+       says "never saw it", not "cannot do it".  A policy trained over +-24 mm makes EVERY sweep
+       point in-distribution, which is the measurement the operator asked for when the ruler
+       measurements turned out to be impossible.
+
+    `com_range_yz` is deliberately NOT widened: the robot is laterally symmetric, the placement
+    uncertainty that motivates this is fore-aft (the rear electronics stack), and widening both
+    would confound the test.
+    """
+
+    # +-0.0558 m on torso+battery = +-24.0 mm whole body, against MassFix's +-8.0 mm.
+    # Nominal is -9.76 mm, so the band spans -33.8 .. +14.2 mm and covers the whole sweep.
+    com_range_x: tuple[float, float] = (-0.0558, 0.0558)
+
+
+@configclass
+class PlenTrack3StandWideEnvCfg(PlenTrack3StandMassFixEnvCfg):
+    """`PlenTrack3StandMassFixEnvCfg` standing 21 deg wider at the hips and ankles. One variable.
+
+    WHY THE DEFAULT POSE AND NOT A REWARD. Three reward terms were tried against the mincing on
+    2026-09-06/07 and all three failed; the third, `rew_ankle_hip_flat`, failed by SUCCEEDING at
+    what it charged for -- it flattened the soles from 4.28 mm of tilt to 0.11 mm and the stepping
+    with nobody pushing got 56 % worse (1.67 -> 2.60 touchdowns/s), while push survival fell 2.4
+    points.  So flat soles are not what the mincing was about, and a fourth posture reward would be
+    the same mistake a fourth time -- this project has watched three of them RELOCATE an asymmetry
+    rather than remove it.
+
+    What has never been attacked is the support polygon the robot has to balance INSIDE.  With
+    nobody pushing, the capture point sits inside it 18.1 % of the time for the previous champion
+    and 2.07 % for the current one: there is almost no static balance available, so stepping is not
+    a defect, it is the only thing left.  Actions are residuals about the DEFAULT pose, so moving
+    the default is how you move the operating point without asking a reward to fight for it.
+
+    THE STANCE IS FREE.  `scripts/track2_foot_flat_reach.py` (pure kinematics -- pinned base, no
+    contact, no policy) swept hip roll +-35 deg against ankle roll +-45 deg on 2026-09-07:
+
+        sole-centre sep   best worst-foot tilt   needs hip/ankle   ankle at a limit?
+             90- 99 mm         0.000 mm            -13 / -13 deg        no
+            110-119            0.000               -21 / -21            no     <- THIS
+            120-129            0.000               -25 / -25            no
+            140-149            2.860               -35 / -31            no
+
+    Both soles are perfectly flat at every width up to 139 mm.  21 deg gives a 113.6 mm sole-centre
+    separation (154.6 mm of geometric span against the zero pose's 91.8) with a 72.6 mm inner gap,
+    so the feet cannot clash, and it leaves 6 deg of hip roll before `r_hip_r_thigh`'s -27.14 deg
+    limit.  25 deg would leave 2, and the catch step needs that travel to throw a foot sideways --
+    it is already latency-limited (landing 160 ms against a 125 ms budget), so spending its
+    remaining ROM would trade a known problem for a worse one.
+
+    Splayed legs are also shorter, so the CoM falls 132.3 -> 128.5 mm for free.  That is a bigger
+    drop than moving the 205 g battery down 15 mm, and it shortens sqrt(L/g) -- the capture point
+    moves less for a given CoM velocity.
+
+    The spawn height comes down with it (0.164 -> 0.1586 m, in `assets_track2.py`), because the
+    lowest sole corner rises from -162.1 to -156.7 mm in the base frame and the stock height would
+    drop the robot onto its feet at every reset.
+
+    WHAT IS NOT CHANGED: the same 800 g URDF and USD, the same actuators, rewards, observation,
+    randomisation and CoM fix.  Against `2026-09-07_02-47-57_ah_full` -- run with the same
+    `env.rew_ankle_hip_flat=-40.0` -- this is a one-variable test of the stance width.
+
+    NOTE the champion recipe carries `env.rew_ankle_hip_flat=-40.0` on the COMMAND LINE; the cfg
+    default is still 0.0 (hard rule 5, so no archived checkpoint changes meaning).  Omitting it
+    silently trains a different recipe.
+    """
+
+    robot_cfg: ArticulationCfg = PLEN_M_WIDE_CFG_HIFI.replace(prim_path="/World/envs/env_.*/Robot")
+
+
+@configclass
+class PlenTrack3StandWideFAEnvCfg(PlenTrack3StandWideEnvCfg):
+    """`PlenTrack3StandWideEnvCfg` with the push impulse weighted FORE-AFT. One variable.
+
+    THE PROBLEM THE WIDE STANCE CREATED. Widening the stance widened the support polygon sideways
+    (91.9 -> 160.8 mm of TRUE bearing width) and could not touch the fore-aft depth, which is the
+    62.9 mm sole length. Measured on `2026-09-07_14-40-30_wide21/model_2499`, the CoM velocity the
+    robot can absorb WITHOUT stepping is 0.702 m/s sideways, 0.360 forward and 0.189 backward -- the
+    CoM sits 9.76 mm behind the sole centre, so backward runs out first.
+
+    Under the stock isotropic impulse most events therefore no longer require a step at all, and the
+    operator watched the catch step look absent at the trained ceiling on 2026-09-07 while the
+    POOLED survival number went UP (54.7 -> 58.5 %). One number over every direction cannot separate
+    "recovered by stepping" from "never had to step", which is this project's oldest mistake in a
+    new place.
+
+    WHY SCALING UP FORE-AFT AND NOT SCALING DOWN LATERAL. The two axes are sampled independently and
+    uniformly, so shrinking the lateral component does not make fore-aft events any more frequent --
+    they were always there at the same rate, and the policy already declines to step for them.
+    Raising the fore-aft component is what actually raises the pressure in the direction that has
+    nowhere else to go.
+
+    Note this raises the peak fore-aft dv ABOVE the range every earlier checkpoint trained on, so
+    `track2_survival_probe.py`'s dv bins stay comparable but the top fore-aft bins are new territory
+    for this policy. That is the intent.
+    """
+
+    # (fore-aft, lateral). Lateral is not removed -- the real robot gets sideways disturbances too,
+    # and a policy that has never seen one is a different failure.
+    push_axis_scale: tuple[float, float] = (1.4, 0.6)
+
+
+@configclass
+class PlenTrack3StandWideLongEnvCfg(PlenTrack3StandWideEnvCfg):
+    """`PlenTrack3StandWideEnvCfg` on a robot whose soles are 20 mm longer AT THE BACK. One variable.
+
+    MEASURED 2026-09-07, `track2_survival_probe.py --by_dir`, survival split by push direction:
+
+        pushed        massfix (narrow)   wide21 (wide stance)
+        LEFT   (+y)        58.6 %             76.1 %
+        RIGHT  (-y)        66.6               72.9
+        FORWARD(+x)        58.9               63.8
+        BACK   (-x)        28.5               22.3      <- worst on BOTH robots
+
+    Backward is a STRUCTURAL problem, not something the wide stance created: the narrow-stance
+    champion is only 28.5 % there too. The cause is geometric -- the CoM sits 9.76 mm BEHIND the
+    sole centre, so of the 62.9 mm sole length only 21.6 mm lies behind the CoM against 41.2 mm in
+    front, and the velocity absorbable without a step is 0.189 m/s backward against 0.360 forward
+    and 0.702 sideways. Widening the stance cannot touch any of that; only sole LENGTH or the CoM
+    can. (It did make backward 6.2 points worse, 3.9 sigma, while buying 12 points laterally.)
+
+    20 mm of extra sole, all of it at the BACK, does two things at once:
+
+        backward half-depth   21.6 -> 41.2 mm      absorbable backward velocity 0.189 -> 0.363 m/s
+        fore-aft asymmetry    41.2/21.6 -> 41.6/41.2   the sole centre moves back onto the CoM
+
+    TWO THINGS MUST MOVE TOGETHER or the run is meaningless: the USD's collision boxes (the physics)
+    and `sole_extra_back_m` (what the capture-point reward BELIEVES the foot is). Both are set from
+    `PLEN_TRACK2_LONGSOLE_EXTRA_M` here for exactly that reason.
+
+    Mass is deliberately unchanged -- about 4 g per foot of real PETG against 19.5 g -- so this is a
+    one-variable test of the geometry. Put the mass in before anything is printed.
+    """
+
+    robot_cfg: ArticulationCfg = PLEN_M_LONG_WIDE_CFG_HIFI.replace(
+        prim_path="/World/envs/env_.*/Robot"
+    )
+    sole_extra_back_m: float = PLEN_TRACK2_LONGSOLE_EXTRA_M
+
+
+@configclass
+class PlenTrack3StandWideFALongEnvCfg(PlenTrack3StandWideLongEnvCfg):
+    """Long soles AND the fore-aft-weighted push. Against `PlenTrack3StandWideLongEnvCfg` this is a
+    one-variable test of the push weighting, on top of the geometry fix.
+
+    Run it second. If the longer sole alone repairs the backward column, the push weighting is not
+    needed and carries a real risk of its own -- it trades lateral exposure for fore-aft, and
+    lateral is what the wide stance just bought.
+    """
+
+    push_axis_scale: tuple[float, float] = (1.4, 0.6)
+
+
+@configclass
+class PlenTrack3StandWide19EnvCfg(PlenTrack3StandWideEnvCfg):
+    """`PlenTrack3StandWideEnvCfg` splayed 19 deg instead of 21. One variable: the stance width.
+
+    THE OPERATOR ASKED FOR THIS ONE BY NUMBER. `2026-09-07_14-40-30_wide21` won on every scalar --
+    stepping with nobody pushing 1.67 -> 0.00 /s, capture point inside the support polygon
+    18.1 -> 98.5 %, sole slip 47.0 -> 1.7 mm/s, torso drift over 35 s 137 -> 2.9 mm, training
+    episode length 537 -> 1048 -- and was NOT promoted, because the GUI said:
+
+        "現在確實站穩，且不會斗來斗去，但缺點就是看起來跨太大步了"
+        "接步看起來失效了"
+        "站姿還是太開，可能要改 +-19 度再訓一趟"
+
+    Hard rule 6, for the eighth time on this project: the eyes are the verdict.
+
+    WHAT 2 DEGREES ACTUALLY CHANGES (`scripts/track2_wide_stance_fk.py`, pure URDF kinematics, no
+    simulator -- it reproduces all 16 published wide-stance values before printing a new one):
+
+                     sole-centre sep   inner gap   worst tilt   CoM height   hip-roll headroom
+        21 deg           113.63 mm      72.63 mm     0.000 mm    128.47 mm       6.14 deg
+        19 deg           107.87         66.87        0.000       129.25          8.14
+        0 deg (old)       50.85          9.85        0.000       132.27         27.14
+
+    So it keeps 79 % of the CoM drop for 91 % of the ADDED width (57.02 mm of extra separation over
+    the zero pose against 21 deg's 62.78), both soles stay exactly flat, the feet
+    still cannot clash -- and it hands a third more hip-roll travel back to the catch step, which is
+    the thing the operator says has gone missing. `r_hip_r_thigh` stops at -27.14 deg in the USD and
+    the catch step throws a foot sideways with whatever is left of that.
+
+    THIS IS NOT EXPECTED TO FIX THE CATCH STEP AND MUST NOT BE READ AS TRYING TO. That was settled
+    on 2026-09-06 and the cause is actuator latency: landing at 160 ms against a 125 ms budget, with
+    hip-roll torque saturating 0.00 of the time -- the torque never even reaches its ceiling, so no
+    amount of ROM is the binding constraint. What 19 deg does is stop making it worse. Separately,
+    2026-09-07 showed the wide stance does not step because it does not NEED to (94.8 % of narrow
+    events in the 0.20-0.30 dv band take a step against 5.4 % of wide ones, at equal survival), so
+    a lower stepping rate here is not by itself a defect. Do not add a reward for stepping.
+
+    WHAT TO COMPARE IT AGAINST: `2026-09-07_14-40-30_wide21/model_2499`, same task family, same
+    seed, same iteration count, and the same `env.rew_ankle_hip_flat=-40.0` on the command line.
+    Quote survival with `--by_dir` and say which window -- the pooled number averages a +12 point
+    lateral gain against a -6.2 point backward loss and reads as +3.4.
+
+    NOTE the champion recipe carries `env.rew_ankle_hip_flat=-40.0` on the COMMAND LINE; the cfg
+    default is still 0.0 (hard rule 5). Omitting it silently trains a different recipe and nothing
+    warns you.
+    """
+
+    robot_cfg: ArticulationCfg = PLEN_M_WIDE19_CFG_HIFI.replace(
+        prim_path="/World/envs/env_.*/Robot"
+    )
+
+
+@configclass
+class PlenTrack3StandWide19LongEnvCfg(PlenTrack3StandWide19EnvCfg):
+    """19 deg of splay on the 20 mm longer sole. Composes the operator's stance with whichever of
+    tonight's two geometry runs earns its place.
+
+    Against `PlenTrack3StandWideLongEnvCfg` this is a one-variable test of the stance width; against
+    `PlenTrack3StandWide19EnvCfg` it is a one-variable test of the sole length. Which of those two
+    readings is the useful one depends on what the long-sole runs say -- run this only if the longer
+    sole survives its own comparison, otherwise `PlenTrack3StandWide19EnvCfg` is the run to do.
+
+    The USD collision boxes and `sole_extra_back_m` (what the capture-point reward believes the foot
+    is) must move together or the run means nothing; both come from `PLEN_TRACK2_LONGSOLE_EXTRA_M`.
+    """
+
+    robot_cfg: ArticulationCfg = PLEN_M_LONG_WIDE19_CFG_HIFI.replace(
+        prim_path="/World/envs/env_.*/Robot"
+    )
+    sole_extra_back_m: float = PLEN_TRACK2_LONGSOLE_EXTRA_M
+
+
+@configclass
+class PlenTrack3StandMassFixPhysEnvCfg(PlenTrack3StandMassFixEnvCfg):
+    """`PlenTrack3StandMassFixEnvCfg` on the "physical" MG90S model (2026-11-05). One variable: the
+    servo -- proportional control IC per PWM frame, DC motor torque-speed line, rotor with Coulomb
+    friction, gear lash between rotor and output inside the pot loop (`mg90s_physical_step`).
+    Everything else -- robot, mass, rewards, observation, latency, DR -- is the parent's."""
+
+    robot_cfg: ArticulationCfg = PLEN_M_CFG_PHYS.replace(prim_path="/World/envs/env_.*/Robot")
+
+    def __post_init__(self):
+        super().__post_init__()
+        import dataclasses
+
+        self.hifi = dataclasses.replace(self.hifi, servo_model="physical")
+
+
+@configclass
+class PlenTrack3StandWide19PhysEnvCfg(PlenTrack3StandWide19EnvCfg):
+    """The wide19 champion's task on the "physical" MG90S model. One variable against
+    `PLEN-Track3-Stand-Wide19-v0`. The champion recipe's ankle/hip-flat weight is baked in: on
+    2026-11-06 two crash `--resume`s dropped the CLI flag and iterations 850-3298 trained without it."""
+
+    robot_cfg: ArticulationCfg = PLEN_M_WIDE19_CFG_PHYS.replace(prim_path="/World/envs/env_.*/Robot")
+    rew_ankle_hip_flat = -40.0
+
+    def __post_init__(self):
+        super().__post_init__()
+        import dataclasses
+
+        self.hifi = dataclasses.replace(self.hifi, servo_model="physical")
+
+
+@configclass
+class PlenTrack3StandWide19PhysDistillEnvCfg(PlenTrack3StandWide19PhysEnvCfg):
+    """Track 3 stage 2 (TCN distillation) on the wide19 physical-servo task: the stage-1 env plus
+    the 50-frame proprio history the student reads."""
+
+    student_history_len = 50  # 0.5 s at 100 Hz; must equal rsl_rl_tcn_cfg.HISTORY_LEN
+
+
+@configclass
+class PlenTrack3StandWide19PhysStudentFTEnvCfg(PlenTrack3StandWide19PhysDistillEnvCfg):
+    """Track 3 stage 3 (asymmetric PPO fine-tune of the distilled student). Same env as stage 2;
+    kept as its own class so the stage has its own gym id and agent cfg."""
+
+
+@configclass
+class PlenTrack3StandWide19PhysStudentFTArmEnvCfg(PlenTrack3StandWide19PhysStudentFTEnvCfg):
+    """Stage 3 continued for the ARMS (2026-11-09). The fine-tuned student catches pushes well but its
+    arm mirror mismatch grew 3.5x over the teacher's (arm_asym_abs 0.115 -> 0.41). Charge the
+    instantaneous mismatch, plus a light pull to the default arm pose, only in calm standing:
+    both are waived for `arm_push_relax_s` after every impulse, so the arms stay free to swing for a
+    catch step. Earlier evidence: an always-on -4.0 symmetry term moved the asymmetry into the torso
+    lean, and the low-passed -4.0 bias term made the arms WORSE in 500 iterations."""
+
+    rew_arm_symmetry = -2.0
+    rew_arm_default_pose = -0.5
+    arm_push_relax_s = 1.0
+
+
+@configclass
+class PlenTrack3StandWide19PhysSymEnvCfg(PlenTrack3StandWide19PhysEnvCfg):
+    """Track 3 redone the way Katayama et al. do it (2026-11-09): ARMS LOCKED and SYMMETRIC DATA
+    AUGMENTATION (the augmentation lives in the agent cfg, `PPOSymRunnerCfg`).
+
+    The paper fixes the upper body and trains 12 leg joints. Every Track 3 fine-tune here grew a
+    lopsided arm pose (arm_asym_abs 0.115 -> 0.41) and penalising it moved the asymmetry into a
+    2-4 deg torso lean. Locking the arms at the default pose removes that degree of freedom at the
+    source -- `track2_arm_lock_probe.py` measured the lock as free at inference (96.7 % vs 96.6 %).
+    The action and observation widths are unchanged (16 / 40 / 100), so every stage-1/2/3
+    checkpoint can warm-start this task; the four arm action slots are simply ignored."""
+
+    arm_lock_rad: tuple = (0.0, 0.0, 0.0, 0.0)
+
+
+@configclass
+class PlenTrack3StandWide19PhysSymDistillEnvCfg(PlenTrack3StandWide19PhysSymEnvCfg):
+    student_history_len = 50  # 0.5 s at 100 Hz; must equal rsl_rl_tcn_cfg.HISTORY_LEN
+
+
+@configclass
+class PlenTrack3StandWide19PhysSymStudentFTEnvCfg(PlenTrack3StandWide19PhysSymDistillEnvCfg):
+    pass

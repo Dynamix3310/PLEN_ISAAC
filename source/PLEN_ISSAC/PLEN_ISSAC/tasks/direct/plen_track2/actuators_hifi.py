@@ -144,6 +144,15 @@ class Mg90sHiFiCfg:
     quantization_rad: float = 0.0043
     """Command-angle grid [rad]. **0.01 -> 0.0043 on 2026-07-28**: the PCA9685 LSB at the 100 Hz
     frame rate, not the ~0.01 rad the old comment guessed. 0 disables quantization."""
+    output_play_rad: float = 0.0
+    """OUTPUT-SIDE gear play [rad], half-width. 0 = off (the default; every archived run had it off).
+
+    `deadband_rad` above lives on the DRIVE side -- it is a play operator on the servo loop's
+    reference, so it shapes commanded motion and is invisible to a load pushing on the joint. With
+    this on, the joint may be pushed +-output_play_rad about the servo's target with NO restoring
+    torque (only damping), the way a real geared output wobbles when the body is shaken. Operator
+    observation 2026-11-05: the powered robot's legs move under a hand shake far more than the sim's.
+    Added for the shake probe (`scripts/track2_shake_probe.py`); not yet fitted to anything."""
     deadband_rad: float = 0.0330
     """Nominal backlash deadband [rad] before per-joint centring and per-env scaling.
     **0.0262 -> 0.038 (2026-07-28) -> 0.0330 (2026-07-29)**: the MEDIAN of the ten measured joints
@@ -313,6 +322,69 @@ class Mg90sHiFiCfg:
     This is NOT a claim that per-joint differences are always noise -- the servo error deadband and
     the two hip rolls' gain are per-joint and real. It is a claim about THIS quantity, which is the
     one whose repeat scatter was measured and found to swamp it."""
+
+
+    # -- "physical" servo model (2026-11-05), selected by servo_model; OFF by default --
+    servo_model: str = "loop"
+    """"loop" = the Stage B chain (integrating reference -> drive-side lash -> PhysX PD), every run
+    up to 2026-11-05. "physical" = `mg90s_physical_step`: the MG90S as built -- a proportional
+    control IC sampling once per PWM frame, a DC motor on its torque-speed line, a motor-side
+    inertia with Coulomb friction, and the gear lash BETWEEN motor and output, inside the pot loop.
+
+    Why: the loop model's reference INTEGRATES position error, so any load is eventually cancelled
+    and the joint cannot be made compliant -- softening it (stiffness x0.25 .. x0.04) or adding
+    output play made the hung robot limit-cycle 8-28 deg at rest (shake probe, 2026-11-05), while
+    the robot holds within ~0.3 deg (P6) and, by the operator's eye, gives way far more under a hand
+    shake. A real analog servo's drive is PROPORTIONAL to error and its gears are backdrivable."""
+    phys_no_load_speed_rad_s: float = 10.47
+    """Motor no-load speed referred to the output [rad/s]: datasheet 0.10 s/60 deg @ 4.8 V. The
+    robot's fastest measured large traverse is 10.02 (96 %), so this is the unit, not a guess."""
+    phys_bandwidth_1_s: float = 37.0
+    """Small-signal loop bandwidth [1/s] = no_load_speed / proportional band. 37 is what the robot's
+    phase at 0.8 Hz implies (bench, see `apply_mg90s_servo_loop`), giving a proportional band of
+    10.47 / 37 = 0.283 rad = 16 deg: full drive beyond 16 deg of error. Cross-check, not a fit: a
+    first-order loop at 37 1/s traverses a 12 deg step at 0.8 x A / (2.2 tau) = 2.8 rad/s and an
+    85 deg step at the speed cap -- the bench measured 2.84 and 9.79 rad/s on r_ankle_r_foot. The
+    Stage B model needed a separate acceleration bound to get that; here it falls out."""
+    phys_pband_rad: float = 0.07
+    """Proportional band [rad] set directly (4 deg); 0 = derive it as no_load_speed / bandwidth (16 deg).
+    0.07 with `phys_vel_feedback_s` 0.030 is the single-joint fit (2026-11-05): 15/30/60 deg step
+    speeds 3.0/6.2/9.1 rad/s against the bench's 2.8/6.6/9.2, and a 4 Hz inertial shake 1/4 of the
+    pure-proportional band's -- the operator's eye estimate of the robot against that model.
+    The derived band ties holding stiffness (stall / pband = 0.67 Nm/rad) to small-step speed, and
+    the robot has both slower small steps AND ~4x less shake swing than that band gives (operator,
+    2026-11-05) -- which only a velocity term (`phys_vel_feedback_s`) can reconcile."""
+    phys_vel_feedback_s: float = 0.030
+    """Back-EMF speed feedback in the control IC [s]: drive = (e - kv * omega_m) / pband. With a
+    narrow band this sets the small-signal time constant to ~kv (bench: 1/37 s) while leaving the
+    static stiffness at stall / pband. 0 = off (pure proportional, the first physical model)."""
+    phys_play_scale: float = 0.5
+    """Gear lash half-width as a fraction of the bench `backlash_rad`. The bench number is the
+    reversal LOOP WIDTH (P3), i.e. the full width, while the lash dead zone is +-play -- so 0.5. The
+    first physical model used 1.0 and rattled through twice the measured slop."""
+    phys_frame_steps: int = 10
+    """Physics substeps per PWM frame: the control IC compares pulse and pot once per frame and
+    holds its drive until the next. T10 runs the PCA9685 at 100 Hz = 10 ms = 10 substeps."""
+    phys_motor_inertia: float = 2.0e-5
+    """Rotor inertia referred to the output [kg m^2] (motor side of the lash). Same number as
+    `armature`, which is ALSO kept on the PhysX joint for explicit-integration stability -- so the
+    reflected inertia is counted twice while engaged. Known, small next to the torque terms."""
+    phys_gear_stiffness: float = 20.0
+    """Gear-mesh stiffness once the lash is taken up [Nm/rad]. The Stage B PD stiffness, which is
+    known to be stable explicit at 1 ms on every joint of this robot."""
+    phys_gear_damping: float = 0.05
+    """Gear-mesh damping while engaged [Nm s/rad]. The Stage B PD damping; ~critical for the rotor."""
+    phys_motor_friction: float = 0.006
+    """Coulomb friction on the motor side [Nm, referred to the output], ~3 % of stall. A guess,
+    bounded by two observations: the robot holds still at rest (needs some) and is backdrivable by
+    hand (cannot be large). Tuned by the shake probe and the rest band."""
+    phys_output_friction: float = 0.004
+    """Coulomb friction on the OUTPUT shaft [Nm] (bearing, horn, link), smoothed as
+    f * tanh(qd / 0.05 rad/s) so it is explicit-stable at 1 ms. Without it a joint whose lash is not
+    preloaded by gravity -- the two hip YAWS, vertical axes -- floats inside the lash and the pot loop
+    hunts: 6.1 / 3.6 deg at rest on CH0 / CH6 (2026-11-05), against the robot's quiet hold."""
+    phys_inner_substeps: int = 10
+    """Motor/gear ODE substeps per physics step (0.1 ms): the rotor-on-mesh mode is ~1000 rad/s."""
 
 
 MG90S_PARAMS: Mg90sHiFiCfg = Mg90sHiFiCfg()
@@ -487,7 +559,70 @@ def apply_backlash_play(
     )
 
 
+
+def mg90s_physical_step(
+    q: torch.Tensor,
+    qd: torch.Tensor,
+    cmd: torch.Tensor,
+    theta_m: torch.Tensor,
+    omega_m: torch.Tensor,
+    duty: torch.Tensor,
+    latch: bool,
+    *,
+    stall: torch.Tensor | float,
+    omega0: torch.Tensor | float,
+    pband: torch.Tensor | float,
+    deadband: torch.Tensor | float,
+    play: torch.Tensor | float,
+    k_gear: float,
+    c_gear: float,
+    j_motor: float,
+    friction: float,
+    dt: float,
+    n_sub: int,
+    kv: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """One physics step of the MG90S as built. Returns (output torque, theta_m, omega_m, duty).
+
+    control IC   once per PWM frame (`latch`): e = cmd - pot(q); zero inside `deadband`; the
+                 normalised error u = e' / pband is held for the frame. Every substep the drive is
+                 duty = clamp(u - kv * omega_m / pband, -1, 1): proportional on the latched error,
+                 minus CONTINUOUS back-EMF speed feedback (sampling it once per 10 ms frame against
+                 a ~1 ms motor is a gain-4 discrete loop and oscillates). The returned `duty` slot
+                 carries u, the frame-held state.
+    motor        tau_m = stall * clamp(duty - omega_m / omega0, -1, 1): the DC torque-speed line.
+                 duty 0 is a shorted H-bridge, i.e. back-EMF braking, which is what holds a servo.
+    gear lash    the output feels k_gear * dz(theta_m - q, play) + c_gear * (omega_m - qd) only once
+                 the lash is taken up; inside it the output is free (only its own joint friction).
+    rotor        j_motor * omega_m' = tau_m - tau_gear - Coulomb friction, semi-implicit, n_sub
+                 substeps with q advanced at qd (the output is PhysX's, fixed for this step).
+
+    All tensors (N, J). The pot reads the OUTPUT, so the lash sits inside the loop -- as on the part.
+    """
+    if latch:
+        e = cmd - q
+        e = torch.sign(e) * torch.clamp(e.abs() - deadband, min=0.0)
+        duty = e / pband
+    h = dt / n_sub
+    tau_acc = torch.zeros_like(q)
+    for i in range(n_sub):
+        q_i = q + qd * (i * h)
+        d = theta_m - q_i
+        dz = d - torch.clamp(d, -play, play) if torch.is_tensor(play) else d - d.clamp(-play, play)
+        engaged = (dz != 0.0).float()
+        tau_g = k_gear * dz + c_gear * (omega_m - qd) * engaged
+        drive = torch.clamp(duty - kv * omega_m / pband, -1.0, 1.0) if kv > 0.0 else torch.clamp(duty, -1.0, 1.0)
+        tau_m = stall * torch.clamp(drive - omega_m / omega0, -1.0, 1.0)
+        w = omega_m + h * (tau_m - tau_g) / j_motor
+        # Coulomb friction as a bounded impulse: it can stop the rotor, never reverse it
+        f_imp = h * friction / j_motor
+        omega_m = torch.where(w.abs() <= f_imp, torch.zeros_like(w), w - torch.sign(w) * f_imp)
+        theta_m = theta_m + h * omega_m
+        tau_acc = tau_acc + tau_g
+    return tau_acc / n_sub, theta_m, omega_m, duty
+
 __all__ = [
+    "mg90s_physical_step",
     "MG90S_PARAMS",
     "apply_backlash_play",
     "apply_mg90s_servo_loop",
