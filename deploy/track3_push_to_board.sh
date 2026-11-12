@@ -4,6 +4,12 @@
 #   ./track3_push_to_board.sh push        copy the Track 3 bundle up and switch to it
 #   ./track3_push_to_board.sh rollback    switch back to the Track 2 champion
 #   ./track3_push_to_board.sh which       just report which bundle is currently active
+#   ./track3_push_to_board.sh list        bundles already uploaded (each keeps its own folder)
+#   ./track3_push_to_board.sh use NAME    make an already-uploaded bundle the active one (no copy)
+#
+# 2026-11-11: every bundle now lands in python/<bundle basename>/ and is KEPT there, so comparing
+# C against 799 on the robot is `use plen_t3sym_C_combo` / `use plen_t3sym_s0_799` + app restart,
+# not a re-upload. The contract, samples and README go up too, so `--parity` can run on the board.
 #
 # WHY A SWAP AND NOT AN OVERWRITE. The champion is the only GUI-verified, previously-deployed policy
 # this project has, and it is the only thing a Track 3 result can be compared against ON THE ROBOT.
@@ -20,6 +26,9 @@ KEY=${PLEN_KEY:-$HOME/.ssh/id_ed25519_unoq}
 APP=${PLEN_APP:-t10_walk_app}
 REMOTE=/home/arduino/ArduinoApps/$APP/python
 LOCAL_T3=${PLEN_T3_BUNDLE:-/home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/track2/deploy/plen_track3_nopot}
+LOCAL_T3=${LOCAL_T3%/}
+NAME=$(basename "$LOCAL_T3")
+FILES="deploy_ref.npz policy_fp32.onnx pi5_run.py deploy_contract.json obs_sample.npy act_sample.npy frame_sample.npy SOURCE.txt README.md"
 
 ssh_() { ssh -i "$KEY" -o StrictHostKeyChecking=no -o ConnectTimeout=15 "arduino@$HOST" "$@"; }
 
@@ -35,8 +44,35 @@ which_() {
   md5sum /home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/track2/deploy/plen_track2_champion/deploy_ref.npz | cut -d' ' -f1
 }
 
+use_() {
+  echo "== making $1 the active bundle (the old one is kept) =="
+  ssh_ "set -e
+        [ -f $REMOTE/$1/policy_fp32.onnx ] || { echo 'no $1 on the board -- push it first'; exit 1; }
+        if [ -d $REMOTE/champion ] && [ ! -d $REMOTE/champion_track2 ]; then
+          mv $REMOTE/champion $REMOTE/champion_track2
+        elif [ -d $REMOTE/champion ]; then
+          rm -rf $REMOTE/champion.prev && mv $REMOTE/champion $REMOTE/champion.prev
+        fi
+        cp -r $REMOTE/$1 $REMOTE/champion"
+}
+
 case "${1:-}" in
   which) which_ ;;
+
+  list)
+    ssh_ "cd $REMOTE && for d in */; do [ -f \$d/deploy_ref.npz ] && \
+          echo \"\$(md5sum \$d/deploy_ref.npz | cut -c1-12)  \$d\"; done; true"
+    ;;
+
+  use)
+    [ -n "${2:-}" ] || { echo "usage: $0 use <bundle name>"; exit 1; }
+    if curl -s -m 8 "http://$HOST:7091/api/state" | grep -q '"running": *true'; then
+      echo "!! the control loop is RUNNING. POST /api/stop first."; exit 1
+    fi
+    use_ "$2"
+    echo "   restart the app: arduino-app-cli app stop/start user:$APP"
+    which_
+    ;;
 
   push)
     for f in deploy_ref.npz policy_fp32.onnx pi5_run.py; do
@@ -46,28 +82,18 @@ case "${1:-}" in
     if curl -s -m 8 "http://$HOST:7091/api/state" | grep -q '"running": *true'; then
       echo "!! the control loop is RUNNING. POST /api/stop first."; exit 1
     fi
-    echo "== 2. copying the Track 3 bundle to $REMOTE/champion_track3 =="
-    ssh_ "mkdir -p $REMOTE/champion_track3"
-    scp -i "$KEY" -o StrictHostKeyChecking=no \
-        "$LOCAL_T3"/deploy_ref.npz "$LOCAL_T3"/policy_fp32.onnx "$LOCAL_T3"/pi5_run.py \
-        "arduino@$HOST:$REMOTE/champion_track3/" || exit 1
+    echo "== 2. copying $NAME to $REMOTE/$NAME =="
+    ssh_ "mkdir -p $REMOTE/$NAME"
+    UP=""; for f in $FILES; do [ -f "$LOCAL_T3/$f" ] && UP="$UP $LOCAL_T3/$f"; done
+    scp -i "$KEY" -o StrictHostKeyChecking=no $UP "arduino@$HOST:$REMOTE/$NAME/" || exit 1
     echo "== 3. verifying the copy byte for byte =="
-    L=$(md5sum "$LOCAL_T3/deploy_ref.npz" | cut -d' ' -f1)
-    R=$(ssh_ "md5sum $REMOTE/champion_track3/deploy_ref.npz | cut -d' ' -f1")
-    [ "$L" = "$R" ] || { echo "!! md5 mismatch: local $L vs board $R"; exit 1; }
-    echo "   deploy_ref.npz md5 $L  OK"
-    L=$(md5sum "$LOCAL_T3/policy_fp32.onnx" | cut -d' ' -f1)
-    R=$(ssh_ "md5sum $REMOTE/champion_track3/policy_fp32.onnx | cut -d' ' -f1")
-    [ "$L" = "$R" ] || { echo "!! onnx md5 mismatch: local $L vs board $R"; exit 1; }
-    echo "   policy_fp32.onnx md5 $L  OK"
-    echo "== 4. swapping (the Track 2 champion is KEPT as champion_track2) =="
-    ssh_ "set -e
-          if [ -d $REMOTE/champion ] && [ ! -d $REMOTE/champion_track2 ]; then
-            mv $REMOTE/champion $REMOTE/champion_track2
-          elif [ -d $REMOTE/champion ]; then
-            rm -rf $REMOTE/champion.prev && mv $REMOTE/champion $REMOTE/champion.prev
-          fi
-          cp -r $REMOTE/champion_track3 $REMOTE/champion"
+    for f in deploy_ref.npz policy_fp32.onnx pi5_run.py; do
+      L=$(md5sum "$LOCAL_T3/$f" | cut -d' ' -f1)
+      R=$(ssh_ "md5sum $REMOTE/$NAME/$f | cut -d' ' -f1")
+      [ "$L" = "$R" ] || { echo "!! $f md5 mismatch: local $L vs board $R"; exit 1; }
+      echo "   $f md5 $L  OK"
+    done
+    use_ "$NAME"
     echo "== 5. restart the app so it re-reads the bundle =="
     echo "   arduino-app-cli app stop  user:$APP"
     echo "   arduino-app-cli app start user:$APP     (~40 s, reflashes the sketch)"
@@ -85,5 +111,5 @@ case "${1:-}" in
     which_
     ;;
 
-  *) sed -n '2,12p' "$0"; exit 1 ;;
+  *) sed -n '2,19p' "$0"; exit 1 ;;
 esac

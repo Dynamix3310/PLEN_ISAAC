@@ -1,0 +1,279 @@
+{
+  "task": "PLEN-Track3-Stand-Wide19-Phys-Sym-StudentFT-v0",
+  "env_cfg_class": "PlenTrack3StandWide19PhysSymStudentFTEnvCfg",
+  "checkpoint": "/home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/track2/logs/rsl_rl/plen_t3_student_ft/2026-11-09_18-41-31_wide19_sym/model_799.pt",
+  "checkpoint_iteration": 799,
+  "push_scale_pinned": 1.0,
+  "transport_delay_range_ms": [
+    17.134,
+    27.678
+  ],
+  "ctrl_joint_names": [
+    "rb_servo_r_hip",
+    "r_hip_r_thigh",
+    "r_thigh_r_knee",
+    "r_knee_r_shin",
+    "r_shin_r_ankle",
+    "r_ankle_r_foot",
+    "lb_servo_l_hip",
+    "l_hip_l_thigh",
+    "l_thigh_l_knee",
+    "l_knee_l_shin",
+    "l_shin_l_ankle",
+    "l_ankle_l_foot",
+    "torso_r_shoulder",
+    "r_shoulder_rs_servo",
+    "torso_l_shoulder",
+    "l_shoulder_ls_servo"
+  ],
+  "leg_joint_names": [
+    "rb_servo_r_hip",
+    "r_hip_r_thigh",
+    "r_thigh_r_knee",
+    "r_knee_r_shin",
+    "r_shin_r_ankle",
+    "r_ankle_r_foot",
+    "lb_servo_l_hip",
+    "l_hip_l_thigh",
+    "l_thigh_l_knee",
+    "l_knee_l_shin",
+    "l_shin_l_ankle",
+    "l_ankle_l_foot"
+  ],
+  "arm_joint_names": [
+    "torso_r_shoulder",
+    "r_shoulder_rs_servo",
+    "torso_l_shoulder",
+    "l_shoulder_ls_servo"
+  ],
+  "arm_joint_indices": [
+    12,
+    13,
+    14,
+    15
+  ],
+  "default_ctrl_joint_pos": [
+    0.0,
+    -0.33161255717277527,
+    0.0,
+    0.0,
+    0.0,
+    -0.33161255717277527,
+    0.0,
+    0.33161255717277527,
+    0.0,
+    0.0,
+    0.0,
+    0.33161255717277527,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "action_scale_vec": [
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+    0.15000000596046448,
+    0.15000000596046448,
+    0.15000000596046448,
+    0.15000000596046448
+  ],
+  "soft_joint_pos_limits": [
+    [
+      -1.204777479171753,
+      0.855677604675293
+    ],
+    [
+      -0.4521024823188782,
+      0.3648024797439575
+    ],
+    [
+      -0.9517024755477905,
+      0.7772024869918823
+    ],
+    [
+      -1.5153274536132812,
+      0.5926275253295898
+    ],
+    [
+      -1.2091399431228638,
+      0.6855400800704956
+    ],
+    [
+      -1.5205624103546143,
+      0.38846248388290405
+    ],
+    [
+      -0.4224900007247925,
+      1.519689917564392
+    ],
+    [
+      -0.3604399561882019,
+      0.6222400069236755
+    ],
+    [
+      -1.2789850234985352,
+      1.2789850234985352
+    ],
+    [
+      -0.6266549825668335,
+      1.514454960823059
+    ],
+    [
+      -1.1240224838256836,
+      0.6877224445343018
+    ],
+    [
+      -0.4259225130081177,
+      1.3858225345611572
+    ],
+    [
+      -1.3414275646209717,
+      1.4961273670196533
+    ],
+    [
+      -0.08211749792098999,
+      1.5284173488616943
+    ],
+    [
+      -1.500054955482483,
+      1.188254952430725
+    ],
+    [
+      -1.530597448348999,
+      -0.002902507781982422
+    ]
+  ],
+  "arm_lock_rad": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "bench_measured": [
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    false,
+    false,
+    false,
+    false
+  ],
+  "bench_loaded_speed_rad_s": [
+    6.56,
+    4.57,
+    7.037,
+    7.66,
+    5.02,
+    7.14,
+    6.56,
+    3.9,
+    4.94,
+    8.33,
+    6.51,
+    6.61,
+    6.56,
+    6.56,
+    6.56,
+    6.56
+  ],
+  "bench_dead_time_s": [
+    0.0386,
+    0.0401,
+    0.0382,
+    0.05,
+    0.053,
+    0.0299,
+    0.0386,
+    0.0255,
+    0.0354,
+    0.039,
+    0.0622,
+    0.031,
+    0.0386,
+    0.0386,
+    0.0386,
+    0.0386
+  ],
+  "open_loop_rule": "A LEG joint with bench_measured == False has no potentiometer: the robot reports its COMMAND in place of a measurement, and the naive velocity substitute (cmd - prev_cmd)/dt has no rate limit at all. Feed the command through a follower slew-limited to that joint's bench_loaded_speed_rad_s and difference THAT instead. Dead time is shipped for completeness and is deliberately NOT applied in the first cut -- the measured violation is a slew violation.",
+  "policy_dt_s": 0.01,
+  "physics_dt_s": 0.001,
+  "decimation": 10,
+  "ema_alpha": 0.6,
+  "obs_dim": 40,
+  "history_len": 50,
+  "net_input_dim": 2000,
+  "action_dim": 16,
+  "obs_names": [
+    "commands",
+    "torso_accel",
+    "torso_gyro",
+    "torso_gravity",
+    "actions",
+    "l_foot_accel",
+    "l_foot_gyro",
+    "r_foot_accel",
+    "r_foot_gyro"
+  ],
+  "obs_dims": [
+    3,
+    3,
+    3,
+    3,
+    16,
+    3,
+    3,
+    3,
+    3
+  ],
+  "obs_descriptions": [
+    "(vx, vy, wz) body-frame velocity command. The Stand task pins all three to 0.0",
+    "torso IMU linear acceleration, body frame, m/s^2, sensor-filtered and range-clipped",
+    "torso IMU angular velocity, body frame, rad/s, range-clipped",
+    "gravity direction projected into the torso frame, unit-ish vector",
+    "the RAW policy output of the previous step (before action_scale), order = ctrl_joint_names",
+    "left-foot IMU linear acceleration, body frame, m/s^2",
+    "left-foot IMU angular velocity, body frame, rad/s",
+    "right-foot IMU linear acceleration, body frame, m/s^2",
+    "right-foot IMU angular velocity, body frame, rad/s"
+  ],
+  "imu_accel_clip": 19.613,
+  "imu_gyro_clip_torso": 4.363,
+  "imu_gyro_clip_foot": 17.453,
+  "imu_lowpass_hz": 44.0,
+  "target_rule": "target(16) = default_ctrl_joint_pos + action_scale_vec * action, elementwise, in the order of ctrl_joint_names. There is NO reference table, NO gait clock, NO amplitude ramp and NO action clipping -- the policy authors the whole target. Clamp the result to soft_joint_pos_limits before it reaches a servo.",
+  "obs_rule": "obs(40) = concat of obs_names in order, dims obs_dims. ASSEMBLE FROM obs_names -- do not hardcode the order, it is not the same for every task. HISTORY WINDOW: the network input is flatten(history[50, 40]), newest frame LAST, one frame appended per policy step. The ring buffer is ZERO-filled on boot (the sim zeroes it on every reset), so the first frames see mostly zeros -- that is trained, do not pre-fill it with copies of the first frame. joint_pos_rel is the measured angle MINUS default_ctrl_joint_pos. `actions` is the RAW policy output of the PREVIOUS step (what went into the network's mouth last time, not the scaled target), zero-filled on boot. TRACK 3: this policy has NO joint_pos_rel and NO joint_vel block -- it never saw the potentiometers in training. Do not zero-fill those slots back in; the frame is 40 wide and the network's input layer is 40. The potentiometers may still be READ on the robot (the servos shake because the multiplexer scans them, which is independent of whether the policy consumes the numbers) -- they simply do not enter the observation.",
+  "arm_lock_rule": "The four arm joints in arm_joint_indices are a static trim on this checkpoint (p10 = median = p90). Holding them at default_ctrl_joint_pos + arm_lock_rad on the robot was MEASURED free at inference on three policies (99.1 % against a 99.5 % free control). Deploy with arm_lock_rad = zeros(4), i.e. the DEFAULT pose. Do NOT lock them mirrored-forward: that costs ~4 points and loses worst at high dv. The OBSERVATION must still report the arms' actual angles; only the TARGET is overridden.",
+  "command_rule": "The Stand task pins commands to (0, 0, 0) -- command_lin_vel_{x,y}_range and command_ang_vel_z_range are all (0.0, 0.0). Publish three zeros. This policy does not walk; it stands and catches itself.",
+  "ema_rule": "The sim runs q_cmd(t) = ema_alpha*q_cmd(t-1) + (1-ema_alpha)*delayed_target at the PHYSICS rate (1 kHz), i.e. 10 substeps per policy step, and the servo model sits downstream of that. On the robot the servo IS the filter -- do not add a second EMA in the host loop unless you have measured that it is missing.",
+  "onnx_parity": {
+    "onnx": "/home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/track2/logs/rsl_rl/plen_t3_student_ft/2026-11-09_18-41-31_wide19_sym/exported/policy.onnx",
+    "checked": true,
+    "n": 512,
+    "max_abs_diff": 0.0003292560577392578,
+    "mean_abs_diff": 3.154924888804089e-05
+  },
+  "obs_sample_shape": [
+    2048,
+    2000
+  ]
+}

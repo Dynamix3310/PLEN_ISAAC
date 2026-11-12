@@ -46,6 +46,9 @@ parser.add_argument("--task", type=str, default="PLEN-Track2-Stand-RealLat-v0")
 parser.add_argument("--num_envs", type=int, default=8)
 parser.add_argument("--steps", type=int, default=256, help="policy steps of observations to capture")
 parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--push_scale", type=float, default=None,
+                    help="pin the push curriculum here instead of inferring it from the iteration "
+                         "number (stages 2/3 train with push_curriculum_start=1.0 from iteration 0)")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 args_cli.headless = True
@@ -134,6 +137,8 @@ def main() -> int:
     _mod, _cls = gym.spec(args_cli.task).kwargs["env_cfg_entry_point"].split(":")
     cfg = getattr(importlib.import_module(_mod), _cls)()
     ceiling, it = trained_ceiling(ckpt, cfg)
+    if args_cli.push_scale is not None:
+        ceiling = float(args_cli.push_scale)
     cfg.scene.num_envs = args_cli.num_envs
     cfg.sim.device = args_cli.device
     cfg.seed = args_cli.seed
@@ -145,7 +150,12 @@ def main() -> int:
     print(f"[EXPORT] transport delay {tuple(cfg.hifi.transport_delay_range_ms)} ms")
     print(f"[EXPORT] push pinned at  {ceiling:.4f} (this checkpoint's trained ceiling)")
 
-    agent_cfg = PPORunnerCfg()
+    # The task's OWN runner cfg: a TCN student (Track 3 stage 3) needs TCNActorCritic and the
+    # student_history obs group, which the plain PPORunnerCfg would silently replace with an MLP.
+    from isaaclab_tasks.utils.parse_cfg import load_cfg_from_registry
+
+    agent_cfg = load_cfg_from_registry(args_cli.task, "rsl_rl_cfg_entry_point")
+    hist_len = int(getattr(cfg, "student_history_len", 0) or 0)
     env = gym.make(args_cli.task, cfg=cfg)
     env = RslRlVecEnvWrapper(env, clip_actions=getattr(agent_cfg, "clip_actions", None))
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=args_cli.device)
@@ -188,16 +198,25 @@ def main() -> int:
             o = o["policy"]
         return o
 
+    # What the NETWORK eats: the flattened history window for a TCN student, else the frame.
+    def _as_net_input(o):
+        if isinstance(o, tuple):
+            o = o[0]
+        if not isinstance(o, torch.Tensor):
+            o = o["student_history"] if hist_len > 0 else o["policy"]
+        return o
+
     # The POLICY is fed the container the runner expects (it indexes it by obs group); only the
     # recording pulls the 72-wide frame out of it. Feeding the bare tensor back in fails inside
     # rsl_rl with `obs[obs_group]`.
     print(f"[EXPORT] observation container {type(obs).__name__}, policy frame "
           f"{tuple(_as_policy_obs(obs).shape)}")
-    obs_buf, act_buf = [], []
+    obs_buf, act_buf, frame_buf = [], [], []
     for _ in range(args_cli.steps):
         with torch.inference_mode():
             act = policy(obs)
-            obs_buf.append(_as_policy_obs(obs).detach().cpu().numpy().copy())
+            obs_buf.append(_as_net_input(obs).detach().cpu().numpy().copy())
+            frame_buf.append(_as_policy_obs(obs).detach().cpu().numpy().copy())
             act_buf.append(act.detach().cpu().numpy().copy())
             obs, _, _, _ = env.step(act)
     obs_np = np.concatenate(obs_buf, axis=0).astype(np.float32)
@@ -244,7 +263,12 @@ def main() -> int:
     obs_rule = (
         f"obs({int(cfg.observation_space)}) = concat of obs_names in order, dims obs_dims. "
         "ASSEMBLE FROM obs_names -- do not hardcode the order, it is not the same for every task. "
-        "Single frame: NO history window. joint_pos_rel is the measured angle MINUS "
+        + (f"HISTORY WINDOW: the network input is flatten(history[{hist_len}, {int(cfg.observation_space)}]), "
+           "newest frame LAST, one frame appended per policy step. The ring buffer is ZERO-filled on "
+           "boot (the sim zeroes it on every reset), so the first frames see mostly zeros -- that is "
+           "trained, do not pre-fill it with copies of the first frame. "
+           if hist_len > 0 else "Single frame: NO history window. ")
+        + "joint_pos_rel is the measured angle MINUS "
         "default_ctrl_joint_pos. `actions` is the RAW policy output of the PREVIOUS step (what went "
         "into the network's mouth last time, not the scaled target), zero-filled on boot."
         + ("" if not getattr(cfg, "drop_joint_obs", False) else
@@ -315,6 +339,8 @@ def main() -> int:
         ema_alpha=float(cfg.ema_alpha),
         # the observation
         obs_dim=int(cfg.observation_space),
+        history_len=hist_len,
+        net_input_dim=int(obs_np.shape[1]),
         action_dim=int(cfg.action_space),
         obs_names=np.array(obs_names),
         obs_dims=obs_dims,
@@ -343,6 +369,8 @@ def main() -> int:
     # a self-consistency check, which would pass even if the board's runtime were wrong.
     np.save(outdir / "obs_sample.npy", obs_np)
     np.save(outdir / "act_sample.npy", act_np)
+    if hist_len > 0:  # per-step frames too, so the board can rebuild the window itself and compare
+        np.save(outdir / "frame_sample.npy", np.concatenate(frame_buf, axis=0).astype(np.float32))
 
     def _jsonable(v):
         if isinstance(v, np.ndarray):
