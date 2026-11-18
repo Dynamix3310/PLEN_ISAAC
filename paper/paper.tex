@@ -1,0 +1,611 @@
+%% ---------------------------------------------------------------------------
+%%  What $2 Servos Actually Do
+%%  Draft v1 -- workshop paper (ICRA / IROS / CoRL / Humanoids), 6 pages
+%%  Compile on Overleaf: pdfLaTeX, IEEEtran class
+%% ---------------------------------------------------------------------------
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\usepackage{xcolor}
+
+\newcommand{\todo}[1]{\textcolor{red}{[\textbf{TODO:} #1]}}
+
+\begin{document}
+
+\title{What \$2 Servos Actually Do: Measuring the Sim-to-Real Gap\\
+on a Low-Cost 3D-Printed Humanoid}
+
+\author{\IEEEauthorblockN{Yun-Wei Tsai}
+\IEEEauthorblockA{\textit{Bachelor Program in Electrical Engineering and Computer Science}\\
+\textit{National Chung Hsing University}\\
+Taichung, Taiwan \\
+fatibrother@gmail.com}
+\and
+\IEEEauthorblockN{Chia-Feng Juang}
+\IEEEauthorblockA{\textit{Department of Electrical Engineering}\\
+\textit{National Chung Hsing University}\\
+Taichung, Taiwan \\
+\todo{advisor email}}
+}
+
+\maketitle
+
+\begin{abstract}
+Sim-to-real transfer for legged robots is usually demonstrated on actuators that
+cost more per joint than an entire hobby-grade robot. We report what happens when
+the same pipeline is applied to twelve MG90S servos, at roughly \$2 each, driving
+a \SI{356}{\gram} 3D-printed humanoid. Bench characterisation of ten leg servos
+shows that the joint-to-joint spread in dead time
+(\SIrange{40.5}{96.3}{\milli\second}), loaded speed
+(\SIrange{4.45}{9.13}{\radian\per\second}, against a datasheet
+\SI{10.47}{\radian\per\second}) and backlash (\SIrange{0.026}{0.069}{\radian}) is
+a fixed per-unit signature rather than noise, and therefore lies outside what
+per-episode domain randomisation can represent. A falsification experiment over
+342 trajectories attributes the steady-state tracking shortfall to insufficient
+torque rather than deadband: a leg joint stalls once the supported centre of mass
+reaches \SIrange{43}{51}{\milli\metre} from its axis, on a \SI{133}{\milli\metre}
+leg. We report an actuator model with zero fitted parameters, its residual against
+the bench's own repeat scatter, and eight modelling levers we tested and rejected.
+Ablations show that measured joint feedback cannot be replaced by the policy's own
+commands, while backlash and servo speed prove tolerable over the measured range.
+On hardware the policy runs at \SI{1.909}{\milli\second} p95 with zero overruns in
+30\,000 control cycles, and the robot walks suspended with a
+\SI{1.57}{\second} gait cycle against the simulator's \SI{1.58}{\second}. It does
+not yet stand unaided on the ground, and we report the measurements that explain
+why. Code, bench data and negative results are open.
+\end{abstract}
+
+\begin{IEEEkeywords}
+sim-to-real transfer, legged locomotion, low-cost robotics, system identification,
+reinforcement learning, humanoid robots
+\end{IEEEkeywords}
+
+% ===========================================================================
+\section{Introduction}
+
+Learning-based locomotion has become reliable enough that the interesting question
+is no longer whether a policy can be transferred to hardware, but what the transfer
+costs. Most published answers were obtained on hardware that is itself expensive.
+The actuators in widely used quadruped and humanoid platforms cost between \$200
+and \$2000 per joint, and they are precise, well instrumented and well modelled.
+A student, a maker, or a laboratory without equipment funding does not have them.
+
+This paper asks what breaks at the other end of the price range. Our platform is a
+3D-printed humanoid derived from the open-source PLEN2, actuated by twelve MG90S
+hobby servos that retail for roughly \$2 each. The servos have no torque sensing,
+no encoder, substantial gear backlash, a control dead zone, and a dead time
+comparable to a tenth of the gait period. We ran a standard three-stage
+teacher--student pipeline on this platform, deployed the resulting policy to an
+on-board \$60 computer, and measured, at each stage, how far the usual assumptions
+sit from the machine.
+
+We want to be explicit about what this paper is not. We do not propose a new
+learning algorithm. The pipeline is privileged learning as described by
+Lee~\emph{et al.}~\cite{lee2020}, Kumar~\emph{et al.}~\cite{kumar2021} and
+Hwangbo~\emph{et al.}~\cite{hwangbo2019}, with the staging adapted from
+Katayama~\emph{et al.}~\cite{katayama2025}. The contribution is measurement, and
+the discipline of reporting what the measurements refused to support.
+
+\textbf{Contributions.}
+\begin{enumerate}
+\item A per-joint bench characterisation of ten MG90S servos, showing that the
+      inter-joint spread is a fixed per-unit signature, not sampling noise, and
+      is therefore not covered by per-episode domain randomisation
+      (Section~\ref{sec:bench}).
+\item An attribution of the steady-state tracking shortfall to torque rather than
+      deadband, by falsifying two competing hypotheses against 342 recorded
+      trajectories, together with a stall budget for the platform
+      (Section~\ref{sec:torque}).
+\item An actuator model in which every parameter is measured rather than fitted,
+      reported with its residual and with the eight modelling levers we tested
+      and rejected (Section~\ref{sec:actuator}).
+\item Ablations isolating which hardware limitations matter: joint feedback cannot
+      be faked, backlash and speed are not risks over the measured range, and
+      control latency collapses between \SI{50}{} and
+      \SI{70}{\milli\second} (Section~\ref{sec:ablation}).
+\item Edge-deployment measurements, including a case where the conventional
+      quantisation advice inverts: half precision is \emph{slower} than single
+      precision on cores without \texttt{asimdhp} (Section~\ref{sec:hardware}).
+\end{enumerate}
+
+% ===========================================================================
+\section{Related Work}
+
+\textbf{Privileged and teacher--student learning.} Training a policy with access to
+simulator state and then distilling it into a proprioception-only student is now
+standard for legged locomotion~\cite{lee2020,kumar2021}. We adopt the three-stage
+form --- privileged teacher, belief-encoder student, asymmetric fine-tune ---
+described for a gear-driven humanoid by Katayama~\emph{et al.}~\cite{katayama2025},
+and use a temporal convolutional network~\cite{bai2018} as the belief encoder.
+
+\textbf{Actuator modelling.} Hwangbo~\emph{et al.}~\cite{hwangbo2019} introduced
+learned actuator networks to close the sim-to-real torque gap for series-elastic
+drives. Our setting differs in that the dominant errors are not compliance but
+backlash, dead time and torque saturation, and in that we deliberately avoid
+fitting: Section~\ref{sec:actuator} reports what a purely measured model achieves
+and where it still fails.
+
+\textbf{Exploration.} High-centre-of-mass gear-driven bipeds converge readily to a
+standing-still local optimum under sparse rewards. We use random network
+distillation~\cite{burda2018} as an intrinsic reward to escape it.
+
+\textbf{Low-cost platforms.} Open humanoid platforms exist, and hobby servos are
+common in education. What is scarce is a quantitative account of how these
+actuators behave inside a learned control loop, and which of their defects the
+policy actually notices. That is the gap this paper addresses.
+
+% ===========================================================================
+\section{Platform}
+\label{sec:platform}
+
+\begin{table}[t]
+\caption{Platform summary}
+\label{tab:platform}
+\centering
+\begin{tabular}{ll}
+\toprule
+Structure & 3D-printed PETG, \SI{356}{\gram} \\
+Leg chain & \SI{133}{\milli\metre} hip to foot, 6 DOF per leg \\
+Actuation & 12 $\times$ MG90S via PCA9685 \\
+Stall torque & \SI{0.1765}{\newton\metre} @ \SI{4.8}{\volt} (datasheet) \\
+Inertial sensing & 3 $\times$ MPU-6050 (torso, both feet), \SI{100}{\hertz} I\textsuperscript{2}C \\
+Joint feedback & potentiometer taps on 10 of 12 leg joints \\
+Compute & Arduino UNO Q (QRB2210 + STM32U585) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The robot (Table~\ref{tab:platform}, \todo{Fig.~1 photo}) is a PLEN2 derivative
+re-modelled so that the joints accept MG90S servos. Rigid printed feet cannot
+carry force--torque sensors, so ground interaction is inferred from inertial
+measurement instead: one IMU on the torso and one on each foot, sampled
+synchronously at \SI{100}{\hertz}.
+
+Ten of the twelve leg servos have their internal feedback potentiometer tapped and
+routed to an ADC, providing measured joint position. Section~\ref{sec:ablation}
+shows this is not optional, and Section~\ref{sec:wiper} reports the price paid for
+it.
+
+% ===========================================================================
+\section{Learning Pipeline}
+\label{sec:pipeline}
+
+Training runs in NVIDIA Isaac Lab with physics at \SI{1}{\kilo\hertz}, decimation
+10 for a \SI{100}{\hertz} control rate, and 4096 parallel environments on a single
+GPU. The three stages are:
+
+\begin{enumerate}
+\item a PPO teacher with privileged access to terrain, friction, contact state and
+      applied external force, with an RND intrinsic reward;
+\item a student restricted to proprioception, whose belief encoder is a TCN over a
+      \SI{0.5}{\second} history (50 frames at \SI{100}{\hertz}), distilled from the
+      teacher;
+\item an asymmetric fine-tune in which the critic retains privileged observations
+      and the actor does not.
+\end{enumerate}
+
+The actor observes 62 dimensions (proprioception plus a gait-clock sine/cosine
+pair), the critic 114 (62 proprioceptive plus 52 privileged), and the action space
+is 12 joint position targets. Domain randomisation covers friction, restitution,
+gravity perturbation, external push, body mass, centre of mass, actuator gain, IMU
+noise and system latency.
+
+Two reward terms exist to protect the hardware rather than to shape the gait:
+first- and second-order action-difference penalties, and an exponential moving
+average on the commanded joint targets. Cheap gear trains strip when driven with
+discontinuous commands.
+
+% ===========================================================================
+\section{Bench Characterisation}
+\label{sec:bench}
+
+We drove each of the ten instrumented leg servos through a staircase of step
+commands at four amplitudes in both directions, recording commanded and measured
+angle at \SI{100}{\hertz}. From these traces we extract command dead time,
+loaded angular speed, backlash deadband, and the 10\% and 90\% rise times.
+
+\begin{table}[t]
+\caption{Per-joint bench system identification, ten leg servos.
+Datasheet no-load speed is \SI{10.47}{\radian\per\second}; the simulator's
+initial backlash assumption was \SI{0.0262}{\radian}.}
+\label{tab:sysid}
+\centering
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+Joint & Dead & Speed & Backlash & $t_{10}$ & $t_{90}$ \\
+      & (ms) & (rad/s) & (rad) & (ms) & (ms) \\
+\midrule
+\texttt{r\_hip\_r\_thigh}    & 91.0 & 4.45 & 0.0547 &  5.3 & 163.5 \\
+\texttt{r\_thigh\_r\_knee}   & 66.6 & 7.04 & 0.0468 & 20.2 & 130.0 \\
+\texttt{r\_knee\_r\_shin}    & 73.7 & 6.05 & 0.0388 & 12.4 & 135.6 \\
+\texttt{r\_shin\_r\_ankle}   & 63.8 & 5.65 & 0.0686 & 60.5 & 196.9 \\
+\texttt{r\_ankle\_r\_foot}   & 63.4 & 9.13 & 0.0307 & 49.8 & 136.8 \\
+\texttt{l\_hip\_l\_thigh}    & 84.7 & 4.69 & 0.0321 &  1.2 & 140.0 \\
+\texttt{l\_thigh\_l\_knee}   & 56.7 & 5.17 & 0.0489 &  5.3 & 136.7 \\
+\texttt{l\_knee\_l\_shin}    & 41.7 & 5.99 & 0.0345 &  5.4 & 142.7 \\
+\texttt{l\_shin\_l\_ankle}   & 96.3 & 6.88 & 0.0372 & 16.8 & 120.1 \\
+\texttt{l\_ankle\_l\_foot}   & 40.5 & 7.59 & 0.0260 & 69.1 & 174.8 \\
+\midrule
+Range & 2.4$\times$ & 2.1$\times$ & 2.6$\times$ & 58$\times$ & 1.6$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:sysid} is the paper's central measurement. Three observations
+follow from it.
+
+\textbf{The datasheet is optimistic by roughly a factor of two.} Median loaded
+speed is \SI{6.0}{\radian\per\second} against a published no-load figure of
+\SI{10.47}{\radian\per\second}. This is expected and is not the interesting part.
+
+\textbf{Backlash is larger and far more variable than assumed.} The simulator
+began with a single value of \SI{0.0262}{\radian}, taken as representative. The
+measured median is \SI{0.038}{\radian} and the range spans a factor of 2.6.
+
+\textbf{The spread is fixed, not random.} Re-measuring returns the same ordering:
+a slow joint is always slow. The variation is a per-unit manufacturing signature.
+This matters because domain randomisation draws one sample per episode and applies
+it to every joint, so no sampled world in training ever contains the heterogeneity
+the real robot exhibits at every instant. Widening the randomisation range does
+not fix this; it makes each world more extreme while keeping it internally
+uniform. Closing the gap requires per-joint parameters, which is a change of model
+structure rather than of constants.
+
+% ===========================================================================
+\section{Where Standard Assumptions Break}
+\label{sec:break}
+
+\subsection{The steady-state shortfall is torque, not deadband}
+\label{sec:torque}
+
+Both simulator and robot fail to reach commanded joint angles, and the obvious
+explanation is deadband plus backlash. That explanation predicts a fixed angular
+offset, independent of load and of commanded amplitude. We tested it against two
+alternatives by driving the two worst-tracking joints through four amplitudes, in
+both directions, ten repetitions each, in two postures, suspended and
+weight-bearing, for 342 recorded trajectories in total.
+
+\begin{table}[t]
+\caption{Median steady-state shortfall, suspended versus weight-bearing.}
+\label{tab:p9}
+\centering
+\begin{tabular}{llrrr}
+\toprule
+Ch & Joint & Suspended & Bearing & Ratio \\
+\midrule
+5 & \texttt{r\_ankle\_r\_foot}  & \ang{1.94} & \ang{3.26} & 1.68$\times$ \\
+8 & \texttt{l\_thigh\_l\_knee}  & \ang{3.97} & \ang{7.74} & 1.95$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The result (Table~\ref{tab:p9}) falsifies both competing hypotheses. The shortfall
+is not posture-independent, so it is not deadband. It does not shrink under load,
+so it is not an artefact of the suspension rig; it nearly doubles. It grows with
+both load and commanded amplitude, which is the signature of insufficient torque.
+
+The datasheet gives a stall torque of \SI{0.1765}{\newton\metre} at
+\SI{4.8}{\volt}. Against the robot's \SI{3.49}{\newton} weight, a leg joint stalls
+when the supported centre of mass reaches \SI{50.6}{\milli\metre} from its axis, or
+\SI{42.7}{\milli\metre} if the supply sags to \SI{4.05}{\volt}. The leg chain is
+\SI{133}{\milli\metre} long. Roughly one third of a leg length of horizontal
+offset is enough to stall a joint, and a lateral recovery step creates exactly that
+offset deliberately.
+
+One cross-check ties this together. The fastest large-amplitude traverse we ever
+recorded on this robot is \SI{10.02}{\radian\per\second}, which is 96\% of the
+no-load speed. A servo running at 96\% of no-load is delivering almost no torque.
+This is why scaling the simulator's effort limit from 1.0 to 0.2 changed nothing
+in our suspended bench gate: \emph{the suspended posture cannot load the joint, and
+never could}. Any protocol that characterises these servos hanging in the air is
+measuring the easy case.
+
+\subsection{Control latency, and where it collapses}
+\label{sec:latency}
+
+The simulator initially drew transport delay uniformly from
+\SIrange{0}{10}{\milli\second}. On hardware the steady-state figure is
+\SIrange{26}{42}{\milli\second}, with a tail reaching
+\SIrange{74}{111}{\milli\second} during a three-minute run.
+
+\begin{table}[t]
+\caption{Latency dose--response, 128 environments, commanded
+\SI{0.0445}{\metre\per\second}.}
+\label{tab:latency}
+\centering
+\small
+\begin{tabular}{lrrrrrrrr}
+\toprule
+Delay (ms) & 0 & 5 & 10 & 20 & 30 & 50 & 70 & 90 \\
+\midrule
+Speed (m/s) & .023 & .022 & .024 & .022 & .028 & .032 & .010 & $-$.003 \\
+Falls (\%)  & 0.0 & 0.0 & 0.0 & 0.3 & 0.3 & 1.2 & 1.7 & 2.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:latency} places a collapse between \SI{50}{} and
+\SI{70}{\milli\second}: the policy is solid to \SI{30}{\milli\second}, quadruples
+its fall rate at \SI{50}{}, and walks backwards at \SI{90}{}. The rising speed at
+\SI{50}{\milli\second} is a symptom of a jerkier gait, not an improvement. The
+robot's operating point therefore sits inside the working band with no margin, and
+its latency tail crosses the cliff intermittently. That is what ``walks, but not
+completely'' looks like from the outside.
+
+We note this table supersedes an earlier one that showed no latency sensitivity at
+all. That result was an artefact: the environment indexed its delay ring buffer
+from a configuration field the sweep script overwrote per row, while the buffer
+length was fixed at construction, so every row applied the same delay. The
+suspiciously flat curve was the bug's fingerprint. We report it because a flat
+dose--response is exactly the shape one hopes for, and therefore the shape least
+likely to be questioned.
+
+\subsection{Instrumenting the servo disturbs the servo}
+\label{sec:wiper}
+
+Tapping the internal feedback potentiometer is the cheapest way to obtain joint
+position from a servo that has no encoder. It is not free. The ten servos whose
+wipers are tapped and scanned through a multiplexer visibly tremble at rest; the
+four arm servos and two hip yaws --- same board, same supply rail, no tap --- do
+not. This is a 10-versus-6 natural control group on one machine.
+
+The mechanism is charge injection from the ADC's sampling capacitor into the
+servo's own feedback node. We installed \SI{10}{\kilo\ohm} series resistors on
+five channels and measured no improvement, which is consistent: series resistance
+cannot prevent charge injection, only slow the recovery from it.
+
+Quantitatively the tremor is not, by itself, the reason the robot cannot stand:
+injecting the measured disturbance rate in simulation still yields 97.5\% survival
+against a 99.7\% control. We report it because the trade-off is structural for any
+low-cost platform choosing between blind joints and disturbed ones.
+
+\subsection{Observation distributions do not overlap}
+
+Recording the policy's own observation inside the control loop (5983 samples over
+\SI{67.6}{\second}) shows that the accelerometer channels are the largest
+distribution mismatch. Torso vertical acceleration spans
+\SIrange{8.84}{11.98}{\metre\per\second\squared} on the robot against
+\SIrange{-80.5}{125.1}{} in simulation, because Isaac Lab derives acceleration from
+a \SI{1}{\milli\second} velocity difference and a footfall is a contact impulse.
+Three of four foot-accelerometer axes sit pinned at the sensor's $\pm$\SI{2}{g}
+rail while the robot is suspended with no ground contact at all. The policy was
+trained on a signal an order of magnitude wider than the one it receives.
+
+% ===========================================================================
+\section{Ablations}
+\label{sec:ablation}
+
+\textbf{Joint feedback cannot be faked.} Substituting the firmware's own filtered
+command output for measured joint state is an attractive simplification, since it
+removes ten ADC channels along with the disturbance of Section~\ref{sec:wiper}. It
+makes the robot walk backwards at \SI{-0.034}{\metre\per\second} against a
+\SI{+0.022}{\metre\per\second} baseline, and fall roughly 150 times more often.
+Replacing joint \emph{velocity} alone is sufficient to cause it. A control
+condition that routes through the same substitution path but refills it with
+measured state reproduces the baseline, confirming the effect is real and not an
+indexing error.
+
+\textbf{Backlash and servo speed are not the risk.} Sweeping the backlash deadband
+from \SIrange{0.0262}{0.073}{\radian} leaves performance flat within $\pm$10\%
+noise, with falls at or below 0.2\%. Sweeping maximum servo speed from
+\SIrange{10.47}{1}{\radian\per\second} still walks, with falls rising only from
+1.1\% to 2.0\%. The measured values, \SI{0.038}{\radian} and
+\SI{6.0}{\radian\per\second}, sit comfortably inside both tested ranges. This is
+a useful negative result: the two defects most visible when handling these servos
+are not the ones that matter.
+
+\textbf{Degradations stack.} Individually mild effects compound:
+\SI{40}{\milli\second} of delay alone gives 0.6\% falls; adding measured backlash
+gives 1.2\%; adding globally slow servos gives 2.0\%.
+
+% ===========================================================================
+\section{An Actuator Model With Zero Fitted Parameters}
+\label{sec:actuator}
+
+Fitting an actuator model to bench data is standard. We deliberately did not,
+after two earlier iterations of this project fitted parameters that later proved
+to be absorbing measurement artefacts. Every term in Table~\ref{tab:actuator} is
+either read from a measurement or read from firmware.
+
+\begin{table}[t]
+\caption{Actuator model terms and their sources. No term is fitted.}
+\label{tab:actuator}
+\centering
+\small
+\begin{tabular}{lll}
+\toprule
+Term & Value & Source \\
+\midrule
+Command dead time & \SI{38.6}{\milli\second}, uniform & bench median \\
+Bench rig latency removed & \SI{5}{\milli\second} & firmware PWM rates \\
+Loaded speed & per joint, 3.90--8.33 & bench \\
+Gear lash & per joint, 0.019--0.067 & bench \\
+Error deadband & per joint, 0.0045--0.0303 & bench staircase \\
+Feedback lag & per joint, 0--\SI{30}{\milli\second} & sine minus step \\
+Joint limits & 16 axes & commanded-angle ROM \\
+Joint friction & 0 & tested, rejected \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Evaluated by a policy-free gate that compares simulated and measured step
+responses per joint and per amplitude, the model fails 11 of 25 judged criteria:
+4 of 24 speed cells, with a median absolute deviation of 13.6\%, and 6 of 25
+$t_{90}$ cells at 10.3\%. Every failure lies at \ang{15}--\ang{30} amplitude;
+\ang{60} and \ang{90} are clean.
+
+We argue this residual should not be reduced further with the present reference
+data. The robot's own repeat scatter at \ang{15} is 25.9\%, falling to 10.9\% at
+\ang{90}. A model that matched the \ang{15} cells more closely than 25.9\% would be
+matching bench noise.
+
+\textbf{Levers tested and rejected.} A global acceleration bound; joint friction
+(buys small-amplitude speed, costs $t_{90}$ twice as fast); torque scaling
+(effort scale 1.0 to 0.2 changes nothing, for the reason given in
+Section~\ref{sec:torque}); a second-order servo loop, rejected from a frequency
+sweep in which 9 of 10 joints improved by 0\% and every fit returned overdamped
+($\zeta$ 2.45--3.00); the bench's own \SI{50}{\hertz} command rate; deadband
+scaled 1.5$\times$ and 2$\times$; gear lash 1.5$\times$.
+
+% ===========================================================================
+\section{Hardware Results}
+\label{sec:hardware}
+
+\subsection{Deployment and quantisation}
+
+The policy is exported to ONNX and quantised, with numerical parity verified
+against real captured observations rather than synthetic inputs
+(Table~\ref{tab:onnx}). At 64 environments in closed loop, every variant matched
+the Torch checkpoint with a 0.0\% fall rate.
+
+\begin{table}[t]
+\caption{ONNX variants. Error is maximum joint-target deviation against fp32;
+the servo's own backlash is \ang{1.5}.}
+\label{tab:onnx}
+\centering
+\small
+\begin{tabular}{lrrl}
+\toprule
+Variant & Size & Max error & Note \\
+\midrule
+fp32          & \SI{624}{\kilo\byte} & --- & shipped \\
+fp16          & \SI{323}{\kilo\byte} & \ang{0.0134} & slower here \\
+int8 dynamic  & \SI{203}{\kilo\byte} & \ang{0.550} & fallback \\
+int8 static   & \SI{203}{\kilo\byte} & \ang{1.45} & alters gait \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On the target board, inference runs at \SI{1.909}{\milli\second} p95, and a
+five-minute soak recorded zero overruns in 30\,000 control cycles with a loop p95
+of \SI{2.976}{\milli\second} and a \SI{48}{\celsius} thermal plateau without a
+heatsink.
+
+Two findings here contradict conventional advice. First, \textbf{half precision is
+slower than single precision on this board}: the QRB2210's cores lack
+\texttt{asimdhp}, so fp16 arithmetic falls back to widening paths, and the
+recommendation that holds for newer ARM cores inverts. Second, the largest single
+latency improvement came not from the policy or the transport but from raising the
+I\textsuperscript{2}C bus clock from \SI{100}{} to \SI{400}{\kilo\hertz}, which
+took the microcontroller tick from \SI{10.2}{} to \SI{6.5}{\milli\second} and
+eliminated overruns (45.4/s to 0). Writing all twelve channels every tick then cost
+\SI{138}{\micro\second} more, and doubling the PWM rate another
+\SI{116}{\micro\second}. Both were affordable only because of the bus change.
+
+\subsection{Walking, suspended}
+
+Suspended, at a commanded \SI{0.04}{\metre\per\second}, the robot walks with a
+measured gait cycle of \SI{1.57}{\second} against the simulator's
+\SI{1.58}{\second} (ten cycles, \SIrange{1.52}{1.75}{\second}), knee amplitude
+\SI{1.28}{\radian}, zero watchdog trips across 22\,509 control steps. A subsequent
+three-minute soak ran 17\,867 steps with no fault.
+
+\subsection{What does not work}
+
+The robot has never balanced unaided on the ground. Comparing the same commands in
+both settings isolates where the discrepancy lies: the commands agree (mean span
+\SI{0.890}{\radian} in simulation against \SI{0.845}{} on the robot), but the
+\emph{response is inverted}. Mean position-to-command ratio is 0.77 in simulation
+and 1.19 on the robot; simulated joints never reach the commanded amplitude while
+real joints overshoot it. The worst case is hip roll, at 0.22/0.29 against
+1.22/1.11.
+
+No element of the current simulated chain (backlash deadband, slew limit, implicit
+PD) can produce overshoot. This is a structural deficiency of the
+actuator model, and it is the open problem this platform now poses.
+
+% ===========================================================================
+\section{Lessons}
+
+\textbf{Check that two numbers are the same measurement before calling their
+difference a model error.} Four times in this project a residual that looked like a
+modelling failure was a comparison failure: medians pooled over different amplitude
+sets after range-of-motion limits silently dropped the large amplitudes on six
+joints; a median-across-amplitudes applied as a hard slew cap; a feedback lag that
+double-counted the control loop's own phase; and a flat $\pm$20\% tolerance band
+narrower than the reference's own repeat scatter. Each would have been ``fixed'' by
+adding a parameter.
+
+\textbf{Scalar metrics and observed gait can disagree, and the gait is right.} One
+fine-tuning run improved every logged scalar over its predecessor, mean reward
+$-27$ to $68$ and mean episode length 18.6 to 735, yet produced a visibly worse
+gait under side-by-side comparison. We kept the earlier checkpoint. We do not have
+an automated metric that would have made this call.
+
+\textbf{Measure the loop before randomising over it.} Retraining against the
+measured control latency, rather than an estimate that summed three half-period
+phasing terms at full width, raised push-recovery survival from 64.9\% to 88.0\%
+and reduced arm asymmetry tenfold without any arm-specific reward term. Survival is
+monotone in latency across the range we tested (64.9\% at \SI{34}{\milli\second},
+88.0\% at \SI{22.4}{}, 95.2\% at \SI{8.5}{}); there is no knee, and every
+millisecond counts.
+
+% ===========================================================================
+\section{Limitations and Future Work}
+
+The robot does not stand unaided on the ground, so every hardware measurement in
+this paper was taken suspended, which Section~\ref{sec:torque} shows is the easier
+posture by a factor approaching two. Torque is marginal for weight bearing,
+and a lateral recovery step deliberately creates the offset that stalls a joint;
+this is a hardware limit that the present servo choice may not clear.
+
+Eight of the eighteen joints in the full-body configuration have no position
+feedback, and Section~\ref{sec:ablation} establishes that commands are not an
+adequate substitute for the legs. The arm case is not yet measured.
+
+The immediate next step is a per-joint actuator model that admits overshoot,
+followed by ground contact with hands-off time-to-fall as the acceptance metric.
+
+% ===========================================================================
+\section{Conclusion}
+
+We applied a standard sim-to-real pipeline to a humanoid built from \$2 servos and
+reported, at each stage, what the assumptions cost. The dominant surprises were not
+where we expected them: backlash and servo speed turned out to be tolerable, while
+per-joint heterogeneity, torque saturation under load, control latency and
+instrumentation-induced disturbance were not. An actuator model built entirely from
+measurement, with no fitted parameters, reaches the bench's own noise floor at
+large amplitudes and remains \(\sim\)13\% off at small ones.
+
+The robot walks suspended with a gait period within 1\% of simulation, and does not
+yet stand on the floor. We think the more useful contribution is the measured
+account of why. All code, bench data, and the dated experimental record including
+negative results are available at
+\url{https://github.com/Dynamix3310/PLEN_ISAAC}.
+
+\section*{Acknowledgment}
+
+This work was supported by the National Science and Technology Council, Taiwan,
+under an Undergraduate Research Grant. \todo{grant number}
+
+\begin{thebibliography}{99}
+\bibitem{lee2020} J. Lee, J. Hwangbo, L. Wellhausen, V. Koltun, and M. Hutter,
+``Learning quadrupedal locomotion over challenging terrain,''
+\emph{Science Robotics}, vol. 5, no. 47, 2020.
+\bibitem{kumar2021} A. Kumar, Z. Fu, D. Pathak, and J. Malik,
+``RMA: Rapid motor adaptation for legged robots,'' in \emph{RSS}, 2021.
+\bibitem{hwangbo2019} J. Hwangbo \emph{et al.},
+``Learning agile and dynamic motor skills for legged robots,''
+\emph{Science Robotics}, vol. 4, no. 26, 2019.
+\bibitem{katayama2025} \todo{Katayama et al., arXiv:2504.00614 --- full author list and title}
+\bibitem{burda2018} Y. Burda, H. Edwards, A. Storkey, and O. Klimov,
+``Exploration by random network distillation,'' in \emph{ICLR}, 2019.
+\bibitem{bai2018} S. Bai, J. Z. Kolter, and V. Koltun,
+``An empirical evaluation of generic convolutional and recurrent networks for
+sequence modeling,'' arXiv:1803.01271, 2018.
+\bibitem{gu2024} X. Gu \emph{et al.}, ``Humanoid-Gym: Reinforcement learning for
+humanoid robot with zero-shot sim2real transfer,'' arXiv:2404.05695, 2024.
+\bibitem{haarnoja2024} T. Haarnoja \emph{et al.}, ``Learning agile soccer skills
+for a bipedal robot with deep reinforcement learning,''
+\emph{Science Robotics}, 2024.
+\end{thebibliography}
+
+\end{document}

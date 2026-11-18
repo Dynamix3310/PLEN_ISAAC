@@ -1,0 +1,7 @@
+name: PLEN T13 Sweep
+description: "Hung-up, lying-flat joint sweep: each leg servo in turn, sine about the zero pose, same timeline as the simulator's track2_supine_sweep.py"
+icon: 〰️
+version: "1.0.0"
+ports:
+  - 7110
+bricks: []

@@ -1,0 +1,7 @@
+name: PLEN T11 Policy
+description: "One-page ON / OFF switch for the balance policy (wide19 or the older original-URDF champion), with auto-off, live status and a preflight-friendly API. Same engine as T10."
+icon: 🕹️
+version: "1.0.0"
+ports:
+  - 7091
+bricks: []

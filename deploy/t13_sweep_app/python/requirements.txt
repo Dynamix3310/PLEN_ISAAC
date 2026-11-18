@@ -1,0 +1,2 @@
+# T7's UI is stdlib http.server plus the App Lab runtime -- no web framework, so nothing to
+# install and nothing to break when the image's Python changes.
