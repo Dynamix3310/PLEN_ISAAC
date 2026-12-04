@@ -42,6 +42,7 @@ def merge_ft_init(
     student_sd: dict[str, torch.Tensor],
     teacher_sd: dict[str, torch.Tensor],
     std_init: float = 0.2,
+    expected_critic_obs: int = EXPECTED_CRITIC_OBS,
 ) -> dict[str, torch.Tensor]:
     """Merge a distill student state-dict with a teacher's critic into an FT-init state-dict.
 
@@ -81,16 +82,16 @@ def merge_ft_init(
 
     # -- validation: critic input width must match the privileged obs the actor-critic will build --
     critic_in = int(teacher_sd["critic.0.weight"].shape[1])
-    if critic_in != EXPECTED_CRITIC_OBS:
+    if critic_in != expected_critic_obs:
         raise ValueError(
-            f"teacher critic input {critic_in} != expected {EXPECTED_CRITIC_OBS} -- wrong teacher?"
+            f"teacher critic input {critic_in} != expected {expected_critic_obs} -- wrong teacher?"
         )
     norm_key = "critic_obs_normalizer._mean"
     if norm_key in teacher_sd:
         norm_size = int(teacher_sd[norm_key].shape[-1])
-        if norm_size != EXPECTED_CRITIC_OBS:
+        if norm_size != expected_critic_obs:
             raise ValueError(
-                f"teacher critic_obs_normalizer size {norm_size} != expected {EXPECTED_CRITIC_OBS}"
+                f"teacher critic_obs_normalizer size {norm_size} != expected {expected_critic_obs}"
             )
     else:
         print("[make_student_ft_init] WARNING: teacher has no critic_obs_normalizer -- critic obs "
@@ -122,12 +123,16 @@ def main() -> None:
     )
     parser.add_argument("--teacher", default=DEFAULT_TEACHER, help=f"PPO teacher checkpoint (default: {DEFAULT_TEACHER})")
     parser.add_argument("--std", type=float, default=0.2, help="action std for the fine-tune init (default: 0.2)")
+    parser.add_argument(
+        "--critic_obs", type=int, default=EXPECTED_CRITIC_OBS,
+        help=f"teacher critic input width (default: {EXPECTED_CRITIC_OBS}; Track 3 is 100)",
+    )
     parser.add_argument("--out", default=DEFAULT_OUT, help=f"output FT-init checkpoint (default: {DEFAULT_OUT})")
     args = parser.parse_args()
 
     student_sd = _load_model_state_dict(args.student)
     teacher_sd = _load_model_state_dict(args.teacher)
-    merged = merge_ft_init(student_sd, teacher_sd, std_init=args.std)
+    merged = merge_ft_init(student_sd, teacher_sd, std_init=args.std, expected_critic_obs=args.critic_obs)
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     # "infos" is REQUIRED: OnPolicyRunner.load() unconditionally returns loaded_dict["infos"]. No

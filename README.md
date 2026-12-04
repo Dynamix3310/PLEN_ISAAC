@@ -27,11 +27,43 @@ and left in place.
 | Policy walks in simulation | ✅ Teacher, distilled student, and PPO-fine-tuned student all confirmed |
 | Policy runs on the robot's own compute | ✅ ONNX on an Arduino UNO Q — **p95 1.909 ms**, 0 / 30 000 control-loop overruns in a 5-minute soak |
 | Robot walks **suspended** | ✅ 2026-07-27 — **1.57 s gait cycle measured against the sim's 1.58 s**, zero watchdog trips across 22 509 control steps; a 3-minute soak ran 17 867 steps clean |
-| Robot stands unaided **on the ground** | ❌ **Not yet.** The machine has never balanced on the floor without hands on it |
-| Gait matches the simulation | ❌ Commands agree; the **response is inverted** — mean `pos/cmd` is 0.77 in sim and **1.19 on the robot**. Real joints overshoot, and nothing in the current sim chain can produce overshoot |
+| Robot stands unaided **on the ground** | ✅ Track 3 (2026-11) — the symmetric policy stands hands-off; with the policy off the robot also holds its default pose for >10 s |
+| Robot **walks hands-off on the ground** | ✅ **2026-12-03, Track 4** — a slow quasi-static gait walked **18.6 s and 15.3 s** before falling, servo outputs enabled throughout. Every faster gait before it fell within 1.4–5 s |
+| Walks indefinitely | ❌ **Not yet.** Both runs end in a fall; the torso rocks about **2× more** than in simulation and leans a fixed 4–5° sideways that the simulation does not have |
+| Simulator ranks policies the way the robot does | ⚠️ Only after a fix found 2026-12-05 — see [Track 4](#track-4--walking-on-the-floor). Before it, the simulator ranked the gait that walked **last** |
 
-**The gap between rows 3 and 5 is what this project is actually about**, and most of the measurement
-work below exists because of it.
+**The gap between "walks in simulation" and "walks on the floor" is what this project is actually
+about**, and most of the measurement work below exists because of it.
+
+---
+
+## Track 4 — walking on the floor
+
+Arms removed, 12 leg servos, ~0.77 kg, one MLP policy with a 24-step observation history at 100 Hz,
+no potentiometer feedback. Full state, bundles and the running queue: [`TRACK4_STATUS.md`](TRACK4_STATUS.md).
+
+**What made it walk** was not a stronger policy but a *slower* one. Candidate S keeps both feet on
+the ground about half of each 3.2 s cycle and is penalized whenever its centre of mass leaves the
+(shrunk) support polygon, so it never needs a fast catch step. Three robot-side fixes were also
+required, each found from a first-step fall: a fixed gait-clock phase at the stand→walk switch, a
+hip-yaw clamp, and clearing the policy's history between runs.
+
+**The simulator disagreed.** In a MuJoCo knife-edge test (48 random small perturbations: CoM ±mm,
+hip height, IMU mount angle), S walked the *fewest* cells:
+
+| servo model in the test | B (fell in 1–5 s) | R (fell in 2–5 s) | **S (walked 15–18 s)** |
+|---|---|---|---|
+| fitted to the robot **hanging in the air** (no-load speed 3 rad/s) | 34 / 48 | 25 / 48 | 14 / 48 |
+| same, no-load speed **halved** (1.5 rad/s) | 2 / 48 | 3 / 48 | **28 / 48** |
+| same, torque reduced instead (0.13 Nm) | 3 / 48 | 0 / 48 | 1 / 48 |
+
+The servo model had been fitted from step responses recorded while the robot was suspended. Halving
+the motor's no-load speed — what a loaded servo looks like — is the first change that makes the
+simulator rank the three policies the way the robot did, and the result holds on a second set of
+cells. Reducing torque alone does not: everything collapses together. Isaac Lab's own fall-rate
+metric does not correlate with the robot at all (the candidate it scores best walks 0 / 48 cells).
+The next generation is being trained with randomized servo speed and selected with the
+half-speed test.
 
 ---
 
@@ -160,6 +192,10 @@ Every millisecond counts, and the last ones count most.**
 
 ## Negative results (kept on purpose)
 
+- **The simulator's favourite gait was the robot's worst, twice.** In Track 4 the MuJoCo knife-edge
+  test ranked the gait that walked 15–18 s on the floor last of three, and Isaac Lab's fall rate
+  picked a candidate that walks none of the half-speed cells. Both were measuring a servo fitted
+  with no load on it. *Validate the validator against the robot before using it to choose.*
 - **More training made the numbers better and the gait worse.** `model_3999` beat `model_1800` on
   every scalar — mean reward −27 → 68, episode length 18.6 → 735 — and lost the side-by-side visual
   comparison. `model_1800` remains the champion. *Watch the robot, not the curves.*
@@ -196,10 +232,15 @@ PLAN.md                     11-phase roadmap
 HANDOFF.md                  full session-by-session state
 TRACK2_SIM2REAL.md          every measured sim/real gap, with evidence strength per row
 TRACK2_LOG.md               dated experiment log — hypotheses, refutations, derivations
+TRACK4_STATUS.md            Track 4 (floor walking): current state, acceptance test, queue
+scripts/mujoco/             MuJoCo sim2sim, servo fits, knife-edge robustness grid
+deploy/plen_t4_noarm_ws_*/  Track 4 on-robot bundles (S = walked hands-off, T = next)
+deploy/plen_t4_steplat/     on-robot servo latency probe (step input while suspended)
 ```
 
-Two long-lived worktrees: **track 1** (12-DOF, deployment, hardware) and **track 2** (18-DOF,
-terrain, high-fidelity MG90S). GPU work is serialized between them.
+Long-lived worktrees: **track 1** (12-DOF, deployment, hardware), **track 2** (18-DOF, terrain,
+high-fidelity MG90S; Track 3 standing grew out of it) and **track 4** (floor walking). GPU work is
+serialized between them.
 
 ---
 
@@ -226,7 +267,7 @@ Deployment details, joint mapping, calibration order and packet semantics are in
 | | |
 |---|---|
 | Platform | PLEN2 derivative, re-modelled for MG90S mounts |
-| Structure | 3D-printed PETG, ~0.36 kg |
+| Structure | 3D-printed PETG; ~0.77 kg as built (the first model assumed 0.36 kg) |
 | Actuation | 12 × MG90S (legs), driven through a PCA9685 |
 | Sensing | 3 × MPU-6050 (both feet + torso) @ 100 Hz I²C; potentiometer taps on 10 leg joints |
 | Compute | Arduino UNO Q (QRB2210 + STM32U585); Raspberry Pi 4B/5 + ESP32 also supported |
