@@ -1,6 +1,6 @@
 # PLEN-ISAAC — bipedal walking on $2 servos
 
-**Sim-to-real deep reinforcement learning for a 3D-printed humanoid built from twelve MG90S hobby
+**Sim-to-real deep reinforcement learning for a 3D-printed humanoid built from eighteen MG90S hobby
 servos.** The premise: most legged-locomotion research runs on actuators that cost more per joint
 than this entire robot. If software can compensate for cheap hardware, humanoid research stops
 being gated on a five-figure budget.
@@ -268,7 +268,7 @@ Deployment details, joint mapping, calibration order and packet semantics are in
 |---|---|
 | Platform | PLEN2 derivative, re-modelled for MG90S mounts |
 | Structure | 3D-printed PETG; ~0.77 kg as built (the first model assumed 0.36 kg) |
-| Actuation | 12 × MG90S (legs), driven through a PCA9685 |
+| Actuation | 18 × MG90S in the full body, 12 of them in the legs (Track 4 walks with the arms removed), driven through a PCA9685 |
 | Sensing | 3 × MPU-6050 (both feet + torso) @ 100 Hz I²C; potentiometer taps on 10 leg joints |
 | Compute | Arduino UNO Q (QRB2210 + STM32U585); Raspberry Pi 4B/5 + ESP32 also supported |
 
