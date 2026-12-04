@@ -69,7 +69,12 @@ def episode(bundle: Path, delay_ms: float, seed: int, vx: float, walk_s: float, 
     lp = None
     renderer = None; frames = []
     if video:
-        renderer = mujoco.Renderer(m, 480, 640); cam = mujoco.MjvCamera(); cam.distance = float(getattr(args, 'cam_dist', 0.6)); cam.elevation = -10; cam.azimuth = 90
+        _E = os.environ  # 2026-12-05 README media: camera angle, size and a brighter headlight
+        if _E.get('SIM2SIM_HEADLIGHT'):
+            m.vis.headlight.ambient[:] = 0.45; m.vis.headlight.diffuse[:] = float(_E['SIM2SIM_HEADLIGHT'])
+        m.vis.global_.offheight = max(int(m.vis.global_.offheight), int(_E.get('SIM2SIM_VID_H', 480)))
+        m.vis.global_.offwidth = max(int(m.vis.global_.offwidth), int(_E.get('SIM2SIM_VID_W', 640)))
+        renderer = mujoco.Renderer(m, int(_E.get('SIM2SIM_VID_H', 480)), int(_E.get('SIM2SIM_VID_W', 640))); cam = mujoco.MjvCamera(); cam.distance = float(getattr(args, 'cam_dist', 0.6)); cam.elevation = float(_E.get('SIM2SIM_CAM_EL', -10)); cam.azimuth = float(_E.get('SIM2SIM_CAM_AZ', 90))
     t_cmd, t0 = float(os.environ.get("SIM2SIM_TCMD", "1.5")), 3.5; t_end = t0 + walk_s   # 2026-12-01 TCMD=0: walk from spawn (Isaac walk envs)
     dec = 10; n_pol = int(round(t_end / (dec * m.opt.timestep)))
     fell = None; air = np.zeros(2); peak = np.zeros(2); prev_c = None; swings = 0; clear = []
