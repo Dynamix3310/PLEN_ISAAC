@@ -10,6 +10,7 @@
 [![Python](https://img.shields.io/badge/python-3.11-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.7-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![Platform](https://img.shields.io/badge/platform-linux--64-lightgrey)](#getting-started)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 [![Robot](https://img.shields.io/badge/robot-walks%20hands--off-brightgreen)](#results)
 
 [**Results**](#results) · [**Method**](#method) · [**Deployment**](#deployment) · [**Getting started**](#getting-started) · [**Hardware**](#hardware) · [**Work log**](TRACK4_STATUS.md)
@@ -393,6 +394,12 @@ Built on [Isaac Lab](https://github.com/isaac-sim/IsaacLab) and its
 and the open-source [PLEN2](https://plen.jp/) platform. Method references: Katayama et al.
 (arXiv:2504.00614), Lee et al. (2020), Kumar et al. (2021), Hwangbo et al. (2019), Burda et al.
 (RND, 2018), Bai et al. (TCN, 2018), Gu et al. (Humanoid-Gym), Radosavovic et al., Haarnoja et al. (2024).
+
+## License
+
+Released under the [MIT License](LICENSE). Files that came from the Isaac Lab extension template keep
+their original BSD-3-Clause headers. The PLEN2 platform it builds on is a separate open-source project
+with its own license.
 
 ## Author
 
