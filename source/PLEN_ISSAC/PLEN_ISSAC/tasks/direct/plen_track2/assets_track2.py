@@ -406,3 +406,32 @@ _PHYS_ACTUATORS = {
 }
 PLEN_M_CFG_PHYS = PLEN_M_CFG_HIFI.replace(actuators=_PHYS_ACTUATORS)
 PLEN_M_WIDE19_CFG_PHYS = PLEN_M_WIDE19_CFG_HIFI.replace(actuators=_PHYS_ACTUATORS)
+
+
+##
+# LONGER LEGS (2026-11-24, Track 4). Operator: the servos are crammed, the step is short and the swing
+# foot scuffs -- would longer legs help? `scripts/t4_make_leg_urdf.py` lengthens the thigh (hip pitch ->
+# knee) and shin (knee -> ankle pitch) of `plen_real_m.urdf` by equal amounts; the USDs are converted
+# with `scripts/tools/convert_urdf.py ... --joint-stiffness 2.0 --joint-damping 0.1` (as plen_m). At the
+# 0-deg stance the legs hang straight, so the spawn height rises by the full extension.
+def _leg_cfg_phys(total_mm: int):
+    usd = str(_TRACK2_PROJECT_ROOT / "usd_real" / f"plen_m_leg{total_mm}" / f"plen_m_leg{total_mm}.usd")
+    z = PLEN_M_CFG_PHYS.init_state.pos[2] + total_mm * 1e-3
+    return PLEN_M_CFG_PHYS.replace(
+        spawn=PLEN_M_CFG_PHYS.spawn.replace(usd_path=usd),
+        init_state=PLEN_M_CFG_PHYS.init_state.replace(pos=(0.0, 0.0, z)),
+    )
+
+
+PLEN_M_LEG10_CFG_PHYS = _leg_cfg_phys(10)
+PLEN_M_LEG20_CFG_PHYS = _leg_cfg_phys(20)
+
+# NO ARMS, NO HEAD (2026-11-25, operator). `scripts/t4_make_noarm_urdf.py`: arm links, the two
+# torso-mounted shoulder servos and the head at 0.5 g each (179 g removed, 800 -> 621 g); the arm
+# joints stay so the 16-DOF action layout is unchanged. Model: single-support stance hip roll
+# 0.145 -> ~0.12 Nm with an upright torso (weak stall 0.12). Same legs, same spawn height.
+PLEN_M_NOARM_CFG_PHYS = PLEN_M_CFG_PHYS.replace(
+    spawn=PLEN_M_CFG_PHYS.spawn.replace(
+        usd_path=str(_TRACK2_PROJECT_ROOT / "usd_real" / "plen_m_noarm" / "plen_m_noarm.usd")
+    ),
+)

@@ -466,3 +466,81 @@ gym.register(
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_tcn_cfg:Track3StudentFTSymRunnerCfg",
     },
 )
+
+# -- Track 4: walking, gait clock, 16 DOF, all three stages (2026-11-12) --
+for _suffix, _cfg, _agent in (
+    ("", "PlenTrack4WalkEnvCfg", "rsl_rl_t4_cfg:T4TeacherRunnerCfg"),
+    ("-Distill", "PlenTrack4WalkDistillEnvCfg", "rsl_rl_t4_cfg:T4DistillRunnerCfg"),
+    ("-StudentFT", "PlenTrack4WalkStudentFTEnvCfg", "rsl_rl_t4_cfg:T4StudentFTRunnerCfg"),
+    # Track 4 smooth (2026-11-16): clipped actions, 25x action_rate, zero clock when standing
+    ("-Smooth", "PlenTrack4WalkSmoothEnvCfg", "rsl_rl_t4_cfg:T4TeacherRunnerCfg"),
+    ("-Smooth-Distill", "PlenTrack4WalkSmoothDistillEnvCfg", "rsl_rl_t4_cfg:T4DistillRunnerCfg"),
+    ("-Smooth-StudentFT", "PlenTrack4WalkSmoothStudentFTEnvCfg", "rsl_rl_t4_cfg:T4StudentFTRunnerCfg"),
+    # Track 4 slow (2026-11-17): 1.6-2.4 s clock, 33 % double support, narrower COM band, zero/IMU DR
+    ("-Slow", "PlenTrack4WalkSlowEnvCfg", "rsl_rl_t4_cfg:T4TeacherRunnerCfg"),
+    ("-Slow-Distill", "PlenTrack4WalkSlowDistillEnvCfg", "rsl_rl_t4_cfg:T4DistillRunnerCfg"),
+    ("-Slow-StudentFT", "PlenTrack4WalkSlowStudentFTEnvCfg", "rsl_rl_t4_cfg:T4StudentFTRunnerCfg"),
+    # Track 4 slow32 (2026-11-22): the slow walker with period and commands scaled by 1.6
+    ("-Slow32", "PlenTrack4WalkSlow32EnvCfg", "rsl_rl_t4_cfg:T4TeacherRunnerCfg"),
+    ("-Slow32-Distill", "PlenTrack4WalkSlow32DistillEnvCfg", "rsl_rl_t4_cfg:T4DistillRunnerCfg"),
+    ("-Slow32-StudentFT", "PlenTrack4WalkSlow32StudentFTEnvCfg", "rsl_rl_t4_cfg:T4StudentFTRunnerCfg"),
+    # Track 4 slow32 weak (2026-11-22): servo stall 0.12 Nm, band 8 deg, matched to the robot under load
+    ("-Slow32Weak", "PlenTrack4WalkSlow32WeakEnvCfg", "rsl_rl_t4_cfg:T4TeacherRunnerCfg"),
+    ("-Slow32Weak-Distill", "PlenTrack4WalkSlow32WeakDistillEnvCfg", "rsl_rl_t4_cfg:T4DistillRunnerCfg"),
+    ("-Slow32Weak-StudentFT", "PlenTrack4WalkSlow32WeakStudentFTEnvCfg", "rsl_rl_t4_cfg:T4StudentFTRunnerCfg"),
+    # Track 4 slow32 weak + LCP (2026-11-23): PPO with a Lipschitz gradient penalty (agents/ppo_lcp.py)
+    ("-Slow32Weak-LCP", "PlenTrack4WalkSlow32WeakEnvCfg", "rsl_rl_t4_cfg:T4TeacherLcpRunnerCfg"),
+    # Track 4 slow32 weak + LCP + longer transport delay 40-90 ms (2026-11-23): the robot falls on walking
+    ("-Slow32Weak-Lat", "PlenTrack4WalkSlow32WeakLatEnvCfg", "rsl_rl_t4_cfg:T4TeacherRunnerCfg"),
+    ("-Slow32Weak-LCP-Lat", "PlenTrack4WalkSlow32WeakLatEnvCfg", "rsl_rl_t4_cfg:T4TeacherLcpRunnerCfg"),
+    # Track 4 longer legs (2026-11-24): thigh+shin +10 / +20 mm in total
+    ("-Slow32Weak-Lat-Leg10", "PlenTrack4WalkSlow32WeakLatLeg10EnvCfg", "rsl_rl_t4_cfg:T4TeacherRunnerCfg"),
+    ("-Slow32Weak-Lat-Leg20", "PlenTrack4WalkSlow32WeakLatLeg20EnvCfg", "rsl_rl_t4_cfg:T4TeacherRunnerCfg"),
+    ("-Slow32Weak-LCP-Lat-Leg10", "PlenTrack4WalkSlow32WeakLatLeg10EnvCfg", "rsl_rl_t4_cfg:T4TeacherLcpRunnerCfg"),
+    ("-Slow32Weak-LCP-Lat-Leg20", "PlenTrack4WalkSlow32WeakLatLeg20EnvCfg", "rsl_rl_t4_cfg:T4TeacherLcpRunnerCfg"),
+    # Track 4 no arms / no head (2026-11-25)
+    ("-Slow32Weak-Lat-NoArm", "PlenTrack4WalkSlow32WeakLatNoArmEnvCfg", "rsl_rl_t4_cfg:T4TeacherRunnerCfg"),
+    ("-Slow32Weak-LCP-Lat-NoArm-Lift", "PlenTrack4WalkSlow32WeakLatNoArmLiftEnvCfg", "rsl_rl_t4_cfg:T4TeacherLcpRunnerCfg"),
+    ("-Slow32Weak-LCP-Lat-NoArm", "PlenTrack4WalkSlow32WeakLatNoArmEnvCfg", "rsl_rl_t4_cfg:T4TeacherLcpRunnerCfg"),
+    ("-Slow32Weak-LCP-Lat-NoArm-Clear", "PlenTrack4WalkSlow32WeakLatNoArmClearEnvCfg", "rsl_rl_t4_cfg:T4TeacherLcpRunnerCfg"),
+    ("-Slow32-NoArm", "PlenTrack4WalkSlow32NoArmEnvCfg", "rsl_rl_t4_cfg:T4TeacherRunnerCfg"),
+    ("-Slow32Weak-NoArm", "PlenTrack4WalkSlow32WeakNoArmEnvCfg", "rsl_rl_t4_cfg:T4TeacherRunnerCfg"),
+    ("-Slow32Weak-LCP-Lat-NoArm-Fwd", "PlenTrack4WalkSlow32WeakLatNoArmFwdEnvCfg", "rsl_rl_t4_cfg:T4TeacherLcpRunnerCfg"),
+    ("-Slow32Weak-LCP-LatRamp-NoArm", "PlenTrack4WalkSlow32WeakLatRampNoArmEnvCfg", "rsl_rl_t4_cfg:T4TeacherLcpRunnerCfg"),
+    ("-Slow32Weak-LCP-Hist-NoArm", "PlenTrack4WalkSlow32WeakLatHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-Slow32Weak-LCP-HistOracle-NoArm", "PlenTrack4WalkSlow32WeakLatHistOracleNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-RealServo-LCP-Hist-NoArm", "PlenTrack4WalkRealServoHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-RealServoSmooth-LCP-Hist-NoArm", "PlenTrack4WalkRealServoSmoothHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-RealServoWide-LCP-Hist-NoArm", "PlenTrack4WalkRealServoWideHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-RealServoFeetOff-LCP-Hist-NoArm", "PlenTrack4WalkRealServoFeetOffHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-RealServoArms-LCP-Hist", "PlenTrack4WalkRealServoArmsHistEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-RealServoStiff-LCP-Hist-NoArm", "PlenTrack4WalkRealServoStiffHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-RealFit-LCP-Hist-NoArm", "PlenTrack4WalkRealFitHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-Upright-LCP-Hist-NoArm", "PlenTrack4WalkUprightHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-UprightStart-LCP-Hist-NoArm", "PlenTrack4WalkUprightStartHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-SmoothStart-LCP-Hist-NoArm", "PlenTrack4WalkSmoothStartHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-SlowServo-LCP-Hist-NoArm", "PlenTrack4WalkSlowServoHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-SlowServoWide-LCP-Hist-NoArm", "PlenTrack4WalkSlowServoWideHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-SlowServoWideStart-LCP-Hist-NoArm", "PlenTrack4WalkSlowServoWideStartHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-NoCwGeneral-LCP-Hist-NoArm", "PlenTrack4WalkNoCwGeneralHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-UprightGeneral-LCP-Hist-NoArm", "PlenTrack4WalkUprightGeneralHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-QuasiStatic-LCP-Hist-NoArm", "PlenTrack4WalkQuasiStaticHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-QuasiStaticSlower-LCP-Hist-NoArm", "PlenTrack4WalkQuasiStaticSlowerHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-QuasiStaticSlowerSlowServo-LCP-Hist-NoArm", "PlenTrack4WalkQuasiStaticSlowerSlowServoHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-QuasiStaticSlowerSlowServoWeak-LCP-Hist-NoArm", "PlenTrack4WalkQuasiStaticSlowerSlowServoWeakHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-QuasiStaticSlowestSlowServo-LCP-Hist-NoArm", "PlenTrack4WalkQuasiStaticSlowestSlowServoHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-QuasiStaticSlowServo-LCP-Hist-NoArm", "PlenTrack4WalkQuasiStaticSlowServoHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-QuasiStaticSlowerSlowServoWide-LCP-Hist-NoArm", "PlenTrack4WalkQuasiStaticSlowerSlowServoWideHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-QuasiStaticSteady-LCP-Hist-NoArm", "PlenTrack4WalkQuasiStaticSteadyHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-RealServoStandPush-LCP-Hist-NoArm", "PlenTrack4WalkRealServoStandPushHistNoArmEnvCfg", "rsl_rl_t4_cfg:T4HistLcpRunnerCfg"),
+    ("-RealServo-LCP-Nar-NoArm", "PlenTrack4WalkRealServoNarNoArmEnvCfg", "rsl_rl_t4_cfg:T4TeacherLcpRunnerCfg"),
+):
+    gym.register(
+        id=f"PLEN-Track4-Walk{_suffix}-v0",
+        entry_point=f"{__name__}.plen_track2_env:PlenTrack2Env",
+        disable_env_checker=True,
+        kwargs={
+            "env_cfg_entry_point": f"{__name__}.plen_track2_env_cfg:{_cfg}",
+            "rsl_rl_cfg_entry_point": f"{agents.__name__}.{_agent}",
+        },
+    )

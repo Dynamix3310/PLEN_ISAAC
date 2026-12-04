@@ -42,6 +42,9 @@ from .assets_track2 import (
     PLEN_M_LONG_WIDE_CFG_HIFI,
     PLEN_M_WIDE19_CFG_HIFI,
     PLEN_M_CFG_PHYS,
+    PLEN_M_LEG10_CFG_PHYS,
+    PLEN_M_LEG20_CFG_PHYS,
+    PLEN_M_NOARM_CFG_PHYS,
     PLEN_M_WIDE19_CFG_PHYS,
     PLEN_M_WIDE_CFG_HIFI,
     PLEN_TRACK2_LONGSOLE_EXTRA_M,
@@ -183,6 +186,17 @@ class PlenTrack2EnvCfg(DirectRLEnvCfg):
     state_space = 132
     # Phase 7-style rolling proprio-history window length for the student obs key. 0 = off (PPO).
     student_history_len = 0
+    # 2026-11-27 (third research memo): ACTOR observation = the last `actor_history_len` proprio
+    # frames, flattened frame-major with the newest frame LAST and zero rows after a reset -- the
+    # exact layout of the deploy runner's `history_len` window. 0/1 = single frame (off). The
+    # proprio frame is also emitted alone as obs key "proprio_now" (the RND state).
+    actor_history_len: int = 0
+    # ORACLE diagnostic (never deployable): the actor also sees, appended after the history, the
+    # command the servo is actually tracking now (post-delay EMA, rel. to default, 16), the true
+    # joint pos (16) and vel (16), and this episode's transport delay (s x 10, 1) -> +49.
+    actor_oracle: bool = False
+    # Critic also sees the effective command (16) and the transport delay (s x 10, 1) -> +17.
+    critic_delay_info: bool = False
 
     # TRACK 3: drop the two 16-wide joint blocks (measured position and velocity) from the ACTOR's
     # observation, taking it 72 -> 40 and the state 132 -> 100. The critic keeps its noiseless
@@ -205,6 +219,30 @@ class PlenTrack2EnvCfg(DirectRLEnvCfg):
     #
     # Default False, so every existing checkpoint keeps its meaning.
     drop_joint_obs: bool = False
+
+    # -- TRACK 4 GAIT CLOCK (2026-11-12). All OFF by default (period 0), so no earlier task changes.
+    # When `gait_clock_period_s > 0` the env keeps a per-env phase in [0, 1), advanced once per policy
+    # step and drawn uniformly at reset, and APPENDS (sin 2*pi*phase, cos 2*pi*phase) to the END of
+    # the proprio frame (obs +2; the critic's privileged block shifts by 2). The left foot is
+    # scheduled to swing while sin < -deadband, the right while sin > +deadband, both feet stand in
+    # between. Mirroring swaps the legs = a half-period shift = both clock slots change sign
+    # (symmetry.py). Envs drawn as "stand" envs (`stand_env_frac`) get a zero command and a schedule
+    # with BOTH feet down, so the same policy learns to stop.
+    gait_clock_period_s: float = 0.0
+    gait_swing_deadband: float = 0.1
+    gait_swing_height_m: float = 0.015       # swing-foot height above the stance foot
+    gait_swing_height_sigma_m: float = 0.008
+    rew_gait_contact: float = 0.0            # + per foot whose contact matches the schedule
+    rew_gait_swing_height: float = 0.0       # + swing foot near gait_swing_height_m
+    # 2026-11-25: measure swing clearance from the lowest sole corner (box of {l,r}_foot collision:
+    # centre x +-0.00925 [l, r], 41 x 62.9 mm, bottom face at z -0.019 in the link frame) instead of
+    # the foot link origin; and charge a swing foot that touches the floor. Both off by default.
+    gait_clear_from_sole: bool = False
+    sole_center_x_lr: tuple = (0.00925, -0.00925)
+    sole_size_xy: tuple = (0.041, 0.062867)
+    sole_z: float = -0.019
+    rew_swing_scuff: float = 0.0             # - per swing foot in contact, per second
+    stand_env_frac: float = 0.0
 
     # simulation
     sim: SimulationCfg = SimulationCfg(dt=1 / 1000, render_interval=decimation)
@@ -342,6 +380,16 @@ class PlenTrack2EnvCfg(DirectRLEnvCfg):
     # the alive stream's 4.0/s -- 27 %, i.e. genuinely expensive -- while the same 12 deg held for
     # 0.3 s costs about 0.6 %.
     rew_lean_bias = 0.0
+    rew_lean_bias_x = 0.0   # pitch twin of rew_lean_bias (2026-11-30), same filter
+    # 2026-12-01 stand-then-walk: this fraction of WALK envs first stands (zero command, stand
+    # schedule, zero clock -- exactly a stand env) for a delay drawn from walk_start_delay_range_s,
+    # then gets its walk command. The robot always starts this way; training never did (walk envs
+    # walked from spawn, stand envs stood all episode), and the real robot falls on the FIRST step.
+    walk_start_frac: float = 0.0
+    walk_start_delay_range_s: tuple = (0.5, 3.0)
+    # 2026-12-02: at the walk edge set the gait clock to U(range) instead of wherever it drifted.
+    # The deploy bundle pins it (START_PHASE 0.15); MuJoCo: start phase 0.35-0.95 falls ~1 s in.
+    walk_start_phase_range: tuple | None = None
 
     # STEP CHATTER (2026-09-06). Charges a foot touchdown ONLY when the capture point has stayed
     # inside the support polygon for `step_chatter_calm_s` -- i.e. when the robot demonstrably did
@@ -1506,3 +1554,800 @@ class PlenTrack3StandWide19PhysSymDistillEnvCfg(PlenTrack3StandWide19PhysSymEnvC
 @configclass
 class PlenTrack3StandWide19PhysSymStudentFTEnvCfg(PlenTrack3StandWide19PhysSymDistillEnvCfg):
     pass
+
+
+# ================================================================================================
+# TRACK 4 -- WALKING (2026-11-12)
+# ================================================================================================
+@configclass
+class PlenTrack4WalkEnvCfg(PlenTrack3StandMassFixPhysEnvCfg):
+    """TRACK 4: walk on velocity commands, with the Track 3 recipe that stood on the real robot.
+
+    Kept from Track 3 (the C set flew on 2026-11-12): physical servo model, the measured 17-28 ms
+    transport, NO potentiometer feedback (actor sees IMUs + its own last action), the left/right
+    mirror (augmentation + mirror loss), and the three-stage teacher -> TCN student -> fine-tune.
+
+    Changed, by operator decision 2026-11-12:
+      * 0-degree stance (feet straight ahead), not the +-19 deg splay -- the splay was measured to
+        trade stepping for absorbing (catch steps 88 % -> 5 %), the opposite of what walking needs.
+      * all 16 joints driven, arms included (no `arm_lock_rad`); the mirror keeps them symmetric.
+      * a gait clock: 2 observation slots + contact-schedule and swing-lift rewards. Obs 40 -> 42,
+        state 100 -> 102.
+      * GENERALISE rather than fit this one robot: the whole-body COM is randomised +-24 mm fore/aft
+        (was +-8). The operator had to move the real counterweight backwards to make the sim-trained
+        stander work, i.e. the placement is uncertain by more than the old band covered.
+      * `rew_capture_point` off: it scores the CoM against the CURRENT support polygon, which pays
+        a policy for never lifting a foot -- a standing incentive that fights the step schedule.
+    """
+
+    observation_space = 42
+    state_space = 102
+
+    # commands: forward-biased, small lateral and yaw, 15 % of episodes told to stand still
+    command_lin_vel_x_range = (-0.02, 0.06)
+    command_lin_vel_y_range = (-0.02, 0.02)
+    command_ang_vel_z_range = (-0.3, 0.3)
+    cmd_curriculum_frozen = False
+    cmd_curriculum_init = 0.5
+    stand_env_frac = 0.15
+
+    # gait clock. 1.0 s per left+right cycle: the MG90S needs ~91 ms to reach 90 % of a step and the
+    # transport adds 17-28 ms, and the Track 1 walker that worked on hardware ran a 1.57 s cycle.
+    gait_clock_period_s = 1.0
+    gait_swing_height_m = 0.015
+    # 2.0 -> 5.0 / 8.0 (operator OK, 2026-11-13): at 2.0 each, run t4_teacher_push025 slid both feet
+    # (single support 22% at it 100 -> 2.6% at it 1500, gait match ~53% = both-feet-down baseline).
+    rew_gait_contact = 5.0
+    rew_gait_swing_height = 8.0
+
+    rew_capture_point = 0.0
+    rew_arm_default_pose = -0.2
+
+    com_range_x: tuple[float, float] = (-0.0558, 0.0558)  # +-24 mm whole body (MassWide's band)
+
+    # Stall torque 0.19 -> 0.17 Nm (operator, 2026-11-12): train against a weaker servo than the
+    # datasheet interpolation. Battery sag still multiplies it per episode (torque_derate 0.8-1.0),
+    # so the trained range is 0.136-0.17 Nm. The PhysX-side clamp stays at 0.19 and never binds.
+    stall_torque_nm: float = 0.17
+
+    # Push halved and delayed (operator OK, 2026-11-13). The first teacher (+-0.5, ramp 0.45->1.0 over
+    # 2000 it) collapsed: episode length 897 -> 388 as push rose, cmd_scale pinned at 0.05, forward
+    # progress 0 through 7500 iterations -- it learned to stand under pushes, never to walk. Start at
+    # zero push and reach the +-0.25 peak only by iteration 6000 so walking forms first.
+    push_velocity_range = (-0.25, 0.25)
+    push_curriculum_start = 0.0
+    push_curriculum_iters = 6000
+
+    def __post_init__(self):
+        super().__post_init__()
+        import dataclasses
+
+        self.hifi = dataclasses.replace(self.hifi, saturation_effort=self.stall_torque_nm)
+
+
+@configclass
+class PlenTrack4WalkDistillEnvCfg(PlenTrack4WalkEnvCfg):
+    student_history_len = 50  # 0.5 s at 100 Hz; must equal rsl_rl_t4_cfg's TCN history
+
+
+@configclass
+class PlenTrack4WalkStudentFTEnvCfg(PlenTrack4WalkDistillEnvCfg):
+    pass
+
+
+# ================================================================================================
+# TRACK 4 SMOOTH -- retrain the teacher for smooth actions and a real stand (2026-11-16, operator OK)
+# ================================================================================================
+@configclass
+class PlenTrack4WalkSmoothEnvCfg(PlenTrack4WalkEnvCfg):
+    """The first Track 4 walker thrashed on hardware: |a| p95 7.2 (max 71, Track 3 C 2.2), legs on
+    the joint limit 22 % of the time, and at cmd 0 it marched in place (single support 63.7 %,
+    drifting 0.083 m/s) in simulation too. action_rate/smoothness together cost only 0.18 of ~9
+    positive per episode, so nothing pushed back. Three changes:
+
+      * `action_clip` 3.0 -- clipped in the env (0.75 rad on the legs at scale 0.25).
+      * `rew_action_rate` -0.004 -> -0.1 (25x), `rew_action_smoothness` -0.004 -> -0.04 (10x):
+        at the old policy's statistics that is ~-1.5 and ~-1.2 per episode against ~9 positive.
+      * stand envs see a zero gait clock (`stand_clock_zero`), and there are more of them (25 %).
+    """
+
+    action_clip: float = 3.0
+    rew_action_rate = -0.1
+    rew_action_smoothness = -0.04
+    stand_clock_zero: bool = True
+    stand_env_frac = 0.25
+
+
+@configclass
+class PlenTrack4WalkSmoothDistillEnvCfg(PlenTrack4WalkSmoothEnvCfg):
+    student_history_len = 50
+
+
+@configclass
+class PlenTrack4WalkSmoothStudentFTEnvCfg(PlenTrack4WalkSmoothDistillEnvCfg):
+    pass
+
+
+# ================================================================================================
+# TRACK 4 SLOW -- a slower, gentler walk (2026-11-17, operator: "重新訓練一個走得速度再慢的")
+# ================================================================================================
+@configclass
+class PlenTrack4WalkSlowEnvCfg(PlenTrack4WalkSmoothEnvCfg):
+    """The smooth walker, slowed down and hardened against what the 2026-11-17 gap analysis found.
+
+    The operator's verdict on the robot was that the 1.0 s walker cannot balance hands-off and moves
+    too fast. Everything below either slows the gait or widens a margin the analysis measured as thin
+    (`logs/stages/2026-11-17_t4_strap_reproduction/`):
+
+      * CLOCK 1.0 s -> 1.6-2.4 s per left+right cycle, drawn per episode. The policy only sees the
+        phase, so one network walks at any period in the band and the runner picks it at deploy time
+        (`gait_clock_period_s` 2.0 is the shipped default). Track 1's walker that ran on the hung
+        robot used 1.57 s.
+      * DOUBLE SUPPORT 6 % -> 33 % of the cycle (`gait_swing_deadband` 0.1 -> 0.5). At 0.1 the robot
+        is on one foot 94 % of the time, which is the most torque-hungry schedule there is, and stall
+        torque x0.7 was the one gap that made both existing policies fall (24-34 % of episodes).
+      * SWING TARGET square 15 mm -> raised sine peaking at 25 mm (`gait_swing_profile`): no pay for
+        snapping the foot off the floor, more clearance where the real leg loses it to lash.
+      * COMMANDS halved: vx -0.01..0.03 m/s, vy +-0.01, yaw +-0.2.
+      * COM band +-24 mm -> -10..+14 mm of whole body. The smooth teacher survives -9..+21 mm and
+        falls backwards within 0.5 s, every time, beyond -12: the rear third of the old band was 27 %
+        of all episodes dying at spawn.
+      * SERVO ZERO ERROR +-2 deg per joint and TORSO IMU MOUNT ERROR +-3 deg pitch/roll, fixed per
+        episode. Neither was randomised before; +-3 deg of zero error cost 6-8 % of episodes and a
+        5 deg IMU pitch error up to 13 %.
+    """
+
+    gait_clock_period_s = 2.0
+    gait_clock_period_range: tuple = (1.6, 2.4)
+    gait_swing_deadband = 0.5
+    gait_swing_profile: str = "sine"
+    gait_swing_height_m = 0.025
+
+    command_lin_vel_x_range = (-0.01, 0.03)
+    command_lin_vel_y_range = (-0.01, 0.01)
+    command_ang_vel_z_range = (-0.2, 0.2)
+
+    com_range_x: tuple[float, float] = (-0.0232, 0.0325)   # -10..+14 mm whole body (x 0.431)
+
+    joint_zero_bias_deg: float = 2.0
+    imu_mount_bias_deg: float = 3.0
+
+    # Push peak cut to 70 % of Track 4's +-0.25 (operator OK, 2026-11-18). First slow teacher
+    # (`2026-11-17_19-41-40_t4_teacher_slow`) held episode length ~1750 up to push 50 %, then lost it
+    # step by step as push rose; at full +-0.25 it sat at 1260-1365 for 1500 iterations with no
+    # recovery (termination -0.29 -> -0.85). 33 % double support and 1.6-2.4 s cycles leave less room
+    # for catch steps than the 1.0 s walker. The resume from model_5000 (which had survived ~0.21)
+    # passes `env.push_curriculum_start=1.0` on the command line, so only that run skips the ramp.
+    push_velocity_range = (-0.175, 0.175)
+
+
+@configclass
+class PlenTrack4WalkSlowDistillEnvCfg(PlenTrack4WalkSlowEnvCfg):
+    student_history_len = 50
+
+
+@configclass
+class PlenTrack4WalkSlowStudentFTEnvCfg(PlenTrack4WalkSlowDistillEnvCfg):
+    pass
+
+
+# ================================================================================================
+# TRACK 4 SLOW32 -- the slow walker at 1/1.6 of its cadence (2026-11-22, operator: real-time steps
+# still too fast, "速度慢60%" = period x1.6)
+# ================================================================================================
+@configclass
+class PlenTrack4WalkSlow32EnvCfg(PlenTrack4WalkSlowEnvCfg):
+    """`PlenTrack4WalkSlowEnvCfg` with every cadence-related number scaled by 1.6.
+
+    * CLOCK 1.6-2.4 s -> 2.56-3.84 s per left+right cycle (default 3.2 s). Double support stays 33 %
+      of the cycle, so each foot now swings ~0.53 s instead of ~0.33 s, and both feet are down for
+      ~1.07 s per cycle.
+    * COMMANDS divided by 1.6 so the stride length stays what the slow walker learned:
+      vx -0.00625..0.01875 m/s, vy +-0.00625, yaw +-0.125 rad/s.
+    * Everything else -- 25 mm sine swing, COM band, zero/IMU mount error, push +-0.175 with the
+      6000-iteration ramp, smooth-action terms -- is unchanged. Trained from scratch (operator).
+
+    The observation is unchanged (42 wide, no joint blocks): like every Track 3/4 policy it never
+    reads the potentiometers; the previous action is its open-loop joint estimate.
+    """
+
+    gait_clock_period_s = 3.2
+    gait_clock_period_range: tuple = (2.56, 3.84)
+    command_lin_vel_x_range = (-0.00625, 0.01875)
+    command_lin_vel_y_range = (-0.00625, 0.00625)
+    command_ang_vel_z_range = (-0.125, 0.125)
+
+    # FOOT-IMU FAULTS (operator, 2026-11-22). The walking record on the robot that night
+    # (`/api/obsrec`, 60 s, vx 0.02, period 2.4 s): both feet hit the sensor rails, +-19.6 m/s^2 and
+    # +-17.5 rad/s, where the sim's p99 is 6-15 m/s^2 and 2-8 rad/s; the left foot froze, at one
+    # point stuck at the accel rail, until the runner's 100-step check stopped the robot. The
+    # operator saw the shake start the moment a foot left the ground. The actor now sees noisy,
+    # railed and frozen foot IMUs; the critic keeps the clean copy. Per episode and per foot, noise
+    # level U(0, 1) x half-width below, 25 % of feet clean; freezes start ~every 5 s per foot and
+    # last 0.2-3 s, half of them holding a rail value.
+    foot_imu_corrupt: bool = True
+    foot_imu_noise_acc: float = 15.0      # m/s^2 half-width at noise level 1
+    foot_imu_noise_gyro: float = 15.0     # rad/s half-width at noise level 1
+    foot_imu_clean_frac: float = 0.25
+    foot_imu_freeze_prob: float = 0.002   # per step, per foot (100 Hz -> one per ~5 s)
+    foot_imu_freeze_steps: tuple = (20, 300)
+    foot_imu_freeze_rail_frac: float = 0.5
+
+
+@configclass
+class PlenTrack4WalkSlow32DistillEnvCfg(PlenTrack4WalkSlow32EnvCfg):
+    student_history_len = 50
+
+
+@configclass
+class PlenTrack4WalkSlow32StudentFTEnvCfg(PlenTrack4WalkSlow32DistillEnvCfg):
+    pass
+
+
+@configclass
+class PlenTrack4WalkSlow32WeakEnvCfg(PlenTrack4WalkSlow32EnvCfg):
+    """Slow32 on a WEAKER, SOFTER servo, calibrated against the robot (operator, 2026-11-22).
+
+    The robot measurement (deploy/t4_realA_capture.py, 6 V servo rail, model_6800, vx 0.01): hung,
+    the left ankle roll reaches its commanded extremes to ~1 deg; with the operator's hand taking part
+    of the weight, ~1.6 deg; hands off, 5.1 deg short (hip roll L 5.0, ankle pitch L 8.2), and the
+    robot falls. The default sim servo (stall 0.17 Nm, proportional band 0.07 rad = 4 deg) falls
+    short by only 2.7 / 1.0 / 0.9 deg under the same policy and command -- it is stronger and stiffer
+    than the robot. A (stall, band) grid with the same policy (scripts/t4_simA.py, table
+    scripts/t4_calib_table.py) matched the robot best at stall 0.12 Nm and band 0.14 rad = 8 deg:
+    4.7 / 5.1 / 7.2 deg, and model_6800 then falls ~12x per minute, as the robot did.
+
+    Fine-tuned from the slow32 teacher; the push ramp restarts (2000 iterations) so the policy first
+    re-learns to walk on the weaker servo before it is shoved at full strength."""
+
+    stall_torque_nm: float = 0.12
+    push_curriculum_iters = 2000
+
+    def __post_init__(self):
+        super().__post_init__()
+        import dataclasses
+
+        self.hifi = dataclasses.replace(self.hifi, phys_pband_rad=0.14)
+
+
+@configclass
+class PlenTrack4WalkSlow32WeakLatEnvCfg(PlenTrack4WalkSlow32WeakEnvCfg):
+    """Slow32Weak with a LONGER transport delay: 40-90 ms instead of the measured 26-42 (2026-11-23).
+
+    Floor runs on 2026-11-23 (LCP model_15250 and model_6800, hands off, vx 0.015): both stood calmly at
+    vx 0 for 22 s, but fell 1.3-2.5 s after the walking command with the foot gyros on their rail. In
+    sim (scripts/t4_sim_imu_probe.py, model_15250) the servo-model sweep and foot-IMU noise/replay did
+    not reproduce it; transport delay did, with a dose-response: 26-42 ms 0.6 falls/env-min, 45-60
+    4.2, 60-80 29 (64/64 envs fell), 90-110 167 -- while standing stayed calm at 60-80 ms. The 26-42 ms
+    figure dates from track 2; the current pipeline (push mode, arms on, tick stretching under servo
+    load) is probably slower. Fine-tuned from model_15250 with the same LCP penalty and full push.
+    The delay buffer must cover the top of the range: 95 substeps (1 ms each)."""
+
+    system_delay_max_steps = 95
+
+    def __post_init__(self):
+        super().__post_init__()
+        import dataclasses
+
+        self.hifi = dataclasses.replace(
+            self.hifi, transport_delay_range_ms=(40.0, 90.0), system_delay_max_steps=95
+        )
+
+
+@configclass
+class PlenTrack4WalkSlow32WeakLatLeg10EnvCfg(PlenTrack4WalkSlow32WeakLatEnvCfg):
+    """Slow32WeakLat on LONGER LEGS: thigh +5 mm, shin +5 mm (2026-11-24, operator: the servos are
+    crammed, the step is short and the swing foot scuffs). URDF from scripts/t4_make_leg_urdf.py; the
+    base-height floor rises with the legs."""
+
+    robot_cfg: ArticulationCfg = PLEN_M_LEG10_CFG_PHYS.replace(prim_path="/World/envs/env_.*/Robot")
+    leg_extra_m: float = 0.010
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.base_height_target = self.base_height_target + self.leg_extra_m
+
+
+@configclass
+class PlenTrack4WalkSlow32WeakLatLeg20EnvCfg(PlenTrack4WalkSlow32WeakLatLeg10EnvCfg):
+    """Thigh +10 mm, shin +10 mm."""
+
+    robot_cfg: ArticulationCfg = PLEN_M_LEG20_CFG_PHYS.replace(prim_path="/World/envs/env_.*/Robot")
+    leg_extra_m: float = 0.020
+
+
+@configclass
+class PlenTrack4WalkSlow32WeakLatNoArmEnvCfg(PlenTrack4WalkSlow32WeakLatEnvCfg):
+    """Slow32WeakLat WITHOUT ARMS AND HEAD (2026-11-25, operator). The simplified model
+    (scripts/t4_leg_model.py) says the stance hip roll needs 0.145 Nm in single support with an upright
+    torso, above the weak servo's 0.12 Nm stall; with the arms gone it is ~0.12 and the torso lean needed
+    to stay under 80 % of stall drops 10 -> 7 deg. Legs unchanged. Arm joints remain (near-massless), so
+    the policy layout is the same as Ctl."""
+
+    robot_cfg: ArticulationCfg = PLEN_M_NOARM_CFG_PHYS.replace(prim_path="/World/envs/env_.*/Robot")
+
+
+@configclass
+class PlenTrack4WalkSlow32WeakLatNoArmLiftEnvCfg(PlenTrack4WalkSlow32WeakLatNoArmEnvCfg):
+    """NoArm + STRONGER FOOT LIFT (2026-11-25, operator after watching lcp_lat model_18249: "the foot
+    never fully lifts, a corner stays on the floor"). Fine-tuned from model_18249.
+      * clearance from the LOWEST sole corner, so a tilted foot dragging a corner earns nothing;
+      * target 25 -> 20 mm: the kinematic model (scripts/t4_leg_model.py, T11 limits) reaches ~19 mm
+        flat-footed within 10 mm fore-aft, 22 mm within 30 mm -- 25 mm measured at the corner is out of
+        reach and would only flatten the gradient;
+      * lift weight 8 -> 12, and -3/s per swing foot touching the floor (gait_contact already pays
+        +2.5/s for the same foot being off, so a scuff now costs 5.5/s in total)."""
+
+    gait_clear_from_sole = True
+    gait_swing_height_m = 0.020
+    rew_gait_swing_height = 12.0
+    rew_swing_scuff = -3.0
+
+
+@configclass
+class PlenTrack4WalkSlow32WeakLatNoArmClearEnvCfg(PlenTrack4WalkSlow32WeakLatNoArmLiftEnvCfg):
+    """NoArm-Lift WITHOUT the scuff penalty (2026-11-25). The Lift fine-tune (fta11) stopped stepping
+    altogether; the -3/s swing-contact penalty most likely made "never lift" the cheapest option.
+    Keeps lowest-corner clearance, 20 mm target and lift x12."""
+
+    rew_swing_scuff = 0.0
+
+
+@configclass
+class PlenTrack4WalkSlow32WeakDistillEnvCfg(PlenTrack4WalkSlow32WeakEnvCfg):
+    student_history_len = 50
+
+
+@configclass
+class PlenTrack4WalkSlow32WeakStudentFTEnvCfg(PlenTrack4WalkSlow32WeakDistillEnvCfg):
+    pass
+
+
+@configclass
+class PlenTrack4WalkSlow32NoArmEnvCfg(PlenTrack4WalkSlow32EnvCfg):
+    """Strong-servo Slow32 teacher WITHOUT ARMS AND HEAD (2026-11-25, operator: retrain the whole
+    lineage on the no-arm body). Fine-tuning the arms-on 18249 onto the 621 g body collapsed stepping
+    (single support 8.0 -> 1.8 per episode length), so rebuild: strong from scratch -> weak -> LCP-Lat."""
+
+    robot_cfg: ArticulationCfg = PLEN_M_NOARM_CFG_PHYS.replace(prim_path="/World/envs/env_.*/Robot")
+
+
+@configclass
+class PlenTrack4WalkSlow32WeakNoArmEnvCfg(PlenTrack4WalkSlow32WeakEnvCfg):
+    """Weak-servo stage of the no-arm rebuild (resumed from the strong no-arm teacher)."""
+
+    robot_cfg: ArticulationCfg = PLEN_M_NOARM_CFG_PHYS.replace(prim_path="/World/envs/env_.*/Robot")
+
+
+@configclass
+class PlenTrack4WalkSlow32WeakLatNoArmFwdEnvCfg(PlenTrack4WalkSlow32WeakLatNoArmEnvCfg):
+    """NoArm weak+lat with a 4x FORWARD-PROGRESS reward (2026-11-26, operator "加強" after model_5550
+    marched in place: vx 0.0001 m/s against a 0.015 command). At Slow32's commands (|vx| <= 0.019 m/s)
+    lin_vel_tracking exp(-50 err^2) pays a standing robot ~99 % of its value, and forward_progress
+    (linear, clamped at the command, 35/s) is worth at most 0.66/s -- smaller than gait_contact. 140/s
+    makes full-speed walking worth ~2.7/s, comparable to the gait terms."""
+
+    rew_forward_progress = 140.0
+
+
+@configclass
+class PlenTrack4WalkSlow32WeakLatRampNoArmEnvCfg(PlenTrack4WalkSlow32WeakLatNoArmEnvCfg):
+    """NoArm weak servo with the transport latency RAMPED, not stepped (2026-11-26, operator after
+    model_8000 stood on the robot). Going from the weak stage's 17-28 ms straight to 40-90 ms
+    (nal/nalf) cut stepping from ~16 to ~3 swings per env per 20 s. Here the range slides linearly
+    from (17.1, 27.7) ms to (40, 90) ms over 2000 iterations, resumed from naw model_3850."""
+
+    lat_curriculum_iters: float = 2000.0
+    lat_curriculum_start: float = 0.0
+    lat_curriculum_from_ms: tuple = (17.134, 27.678)
+
+
+@configclass
+class PlenTrack4WalkSlow32WeakLatHistNoArmEnvCfg(PlenTrack4WalkSlow32WeakLatNoArmEnvCfg):
+    """NoArm weak servo + latency with a 24-frame ACTOR HISTORY (2026-11-27, third research memo).
+
+    Why: with 40-90 ms transport the robot has 4-9 policy steps in flight, and the NOPOT actor saw
+    only its last action. Under state augmentation the actor needs the in-flight commands plus the
+    servo's settle time (t90 ~128 ms): ~220-250 ms = 24 steps at 100 Hz. Frame-major, newest last,
+    zeros after reset -- identical to the deploy runner's `history_len` window. The critic also
+    gets the effective (post-delay) command and the episode's delay value.
+
+    Latency: one-sided-ish widening from nar's (40, 90) ms to (20, 110) ms over 1000 iterations
+    (the robot's tail reaches 74-111 ms). Warm-started from nar model_7849 through
+    scripts/t4_hist_surgery.py (old first-layer weights on the newest frame, the rest zero)."""
+
+    actor_history_len: int = 24
+    critic_delay_info: bool = True
+    observation_space = 42 * 24
+    state_space = 102 + 17
+    system_delay_max_steps = 115
+    lat_curriculum_iters: float = 1000.0
+    lat_curriculum_start: float = 0.0
+    lat_curriculum_from_ms: tuple = (40.0, 90.0)
+
+    def __post_init__(self):
+        super().__post_init__()
+        import dataclasses
+
+        self.hifi = dataclasses.replace(
+            self.hifi, transport_delay_range_ms=(20.0, 110.0), system_delay_max_steps=115
+        )
+
+
+@configclass
+class PlenTrack4WalkRealServoHistNoArmEnvCfg(PlenTrack4WalkSlow32WeakLatHistNoArmEnvCfg):
+    """H24 NoArm on the servo and delay FITTED TO THE ROBOT (2026-11-28, operator).
+
+    Robot, 2026-11-27: with no policy (servos holding the default pose) it stands > 10 s every time,
+    a few slow backward falls after 15-20 s; the sim at the Slow32Weak values (0.12 Nm, 0.14 rad)
+    falls in 0.6-1 s. With h24 running it shakes at 6-7 Hz, 1.6-1.8 deg/step (sim 0.28, 1.9 Hz).
+    PWM 50 vs 100 Hz and the gyro scale (hand-turned 90 deg: ratio 0.97-1.03) were ruled out.
+    MuJoCo (scripts/mujoco/servo_calib_sweep.py + sim2sim traces) reproduces BOTH only with a
+    stronger, stiffer servo and a shorter delay: stall 0.16-0.20 Nm, band 0.08-0.12 rad, 25-40 ms
+    -- i.e. back near the bench fit (0.17 / 0.07) and the track-2 measured 26-42 ms. The 11-22 weak
+    servo and the 11-23 long delay were both wrong turns.
+
+    DR around the fit with margin: stall 0.19 x derate (0.75, 1.0) = 0.14-0.19 Nm (0.19 is the
+    PhysX/actuator clamp in the asset, so a higher nominal would silently clip there), band
+    0.07-0.13 rad per episode, transport 20-60 ms. Foot IMU faults lightened (operator: the policy
+    learned to ignore both feet; the left foot rarely drops out now). Fine-tuned from h24 9048."""
+
+    stall_torque_nm: float = 0.19
+    lat_curriculum_iters: float = 1.0
+    lat_curriculum_start: float = 1.0
+    foot_imu_noise_acc: float = 2.0
+    foot_imu_noise_gyro: float = 1.0
+    foot_imu_clean_frac: float = 0.5
+    foot_imu_freeze_prob: float = 0.0002
+    foot_imu_freeze_rail_frac: float = 0.25
+
+    def __post_init__(self):
+        super().__post_init__()
+        import dataclasses
+
+        self.hifi = dataclasses.replace(
+            self.hifi, transport_delay_range_ms=(20.0, 60.0), phys_pband_range_rad=(0.07, 0.13),
+            saturation_effort=self.stall_torque_nm,
+        )
+        self.events.torque_derate.params["derate_range"] = (0.75, 1.0)
+
+
+def _real_servo(cfg, pband=(0.07, 0.13), delay=(20.0, 60.0), derate=(0.75, 1.0)):
+    """Servo/delay FITTED TO THE ROBOT (2026-11-28), see PlenTrack4WalkRealServoHistNoArmEnvCfg."""
+    import dataclasses
+
+    cfg.hifi = dataclasses.replace(cfg.hifi, transport_delay_range_ms=tuple(delay), phys_pband_range_rad=tuple(pband),
+                                   saturation_effort=cfg.stall_torque_nm)
+    cfg.events.torque_derate.params["derate_range"] = tuple(derate)
+
+
+@configclass
+class PlenTrack4WalkRealServoSmoothHistNoArmEnvCfg(PlenTrack4WalkRealServoHistNoArmEnvCfg):
+    """Weekend candidate B (2026-11-28): RealServo + 2.5x action-rate penalty (run with lcp_coef 0.03).
+    Hedge: the fine-tuned policy may still be too aggressive for the robot's stiffer loop."""
+
+    rew_action_rate = -0.25
+
+
+@configclass
+class PlenTrack4WalkRealServoWideHistNoArmEnvCfg(PlenTrack4WalkRealServoHistNoArmEnvCfg):
+    """Weekend candidate C: WIDE servo/delay DR -- stall 0.12-0.19 Nm, band 0.06-0.16 rad, 15-80 ms.
+    Hedge: the MuJoCo fit sits on a stiffness/delay ridge and could be off either way."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        _real_servo(self, pband=(0.06, 0.16), delay=(15.0, 80.0), derate=(0.65, 1.0))  # buffer stays 115 steps
+
+
+@configclass
+class PlenTrack4WalkRealServoFeetOffHistNoArmEnvCfg(PlenTrack4WalkRealServoHistNoArmEnvCfg):
+    """Weekend candidate D: RealServo with the ORIGINAL heavy foot-IMU faults, so the policy keeps
+    ignoring both feet. Hedge: the left foot IMU read acc_z 1.5 m/s^2 / gyro bias ~1 rad/s on 11-27."""
+
+    foot_imu_noise_acc: float = 15.0
+    foot_imu_noise_gyro: float = 15.0
+    foot_imu_clean_frac: float = 0.25
+    foot_imu_freeze_prob: float = 0.002
+    foot_imu_freeze_rail_frac: float = 0.5
+
+
+@configclass
+class PlenTrack4WalkRealServoArmsHistEnvCfg(PlenTrack4WalkRealServoHistNoArmEnvCfg):
+    """Candidate H (2026-11-29, operator: "try training with the arms"). MuJoCo with the 800 g
+    with-arms URDF: A / B / X2 stand 13.5 s but fall 2-4 s after the walk command in every fitted
+    cell -- the no-arm policies never met the extra 180 g of upper body. ONE change from A: the
+    with-arms robot (PLEN_M_CFG_PHYS, arm links + shoulder servos + head back). The arms stay driven
+    by the policy (16-DOF, mirror-symmetric) -> deploy with ARMS_ON. The push ramps again from 30 %
+    over 800 iterations because the heavier body re-learns its balance first."""
+
+    robot_cfg: ArticulationCfg = PLEN_M_CFG_PHYS.replace(prim_path="/World/envs/env_.*/Robot")
+    push_curriculum_start = 0.3
+    push_curriculum_iters = 800
+
+
+@configclass
+class PlenTrack4WalkRealServoStiffHistNoArmEnvCfg(PlenTrack4WalkRealServoHistNoArmEnvCfg):
+    """Candidate G (2026-11-29): the MuJoCo shake search (scripts/mujoco/shake_search.sh) found the
+    robot-like 6-7 Hz shake of h24 9048 over stall 0.16-0.25 x band 0.04-0.14 x 15-55 ms. A, B and
+    C survive 87-95 % of those 60 cells; their failures sit at bands STIFFER than trained (0.04-0.06,
+    C falls at 1 s with a 7 Hz command) and at 55 ms. One change from A: the per-episode
+    proportional band widens down to 0.04 rad and the delay to 15 ms (both ends were 0.07 / 20)."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        _real_servo(self, pband=(0.04, 0.13), delay=(15.0, 60.0))
+
+
+@configclass
+class PlenTrack4WalkRealFitHistNoArmEnvCfg(PlenTrack4WalkRealServoSmoothHistNoArmEnvCfg):
+    """Candidate J (2026-11-30): servo FITTED TO THE ROBOT'S STEPLAT (hung, right knee square wave:
+    5 deg 57.5 ms, 3 deg 61.6 ms). MuJoCo fit (scripts/mujoco/mg90s_np.py SIM2SIM_* knobs): ~0 transport,
+    servo dead time x2, band 0.03 rad, kv 0.01, no-load 3 rad/s, play x0.2, error deadband x0.3, stall
+    0.20. Fitted on the two delays only, it reproduces h24 9048's real 6-7 Hz shake on all three
+    metrics. Under it B walks 100 % without shaking (fails at stall 0.16), G falls at the start.
+    DR around the fit: band 0.02-0.06, transport 0-20 ms, stall 0.20 x derate (0.8, 1.05)."""
+
+    stall_torque_nm: float = 0.20
+
+    def __post_init__(self):
+        super().__post_init__()
+        import dataclasses
+        _real_servo(self, pband=(0.02, 0.06), delay=(0.0, 20.0), derate=(0.8, 1.05))
+        self.hifi = dataclasses.replace(self.hifi, phys_vel_feedback_s=0.01, phys_no_load_speed_rad_s=3.0,
+                                        phys_play_scale=0.2, servo_dead_time_scale=2.0, servo_err_deadband_scale=0.3)
+
+
+@configclass
+class PlenTrack4WalkSlowServoHistNoArmEnvCfg(PlenTrack4WalkRealServoSmoothHistNoArmEnvCfg):
+    """Candidate N (2026-12-01): B's recipe + per-env DR of the servo's velocity feedback (0.01-0.03)
+    and no-load speed (x0.29-1.0 of 10.47 rad/s). MuJoCo knife MC: B walks 47/48 cells with the Isaac-
+    nominal servo but 22/48 with the robot-fitted one, all first-step falls with the CoM >= 1.5 mm
+    back; one knob at a time, kv alone -> 12/48, omega0 alone -> 23/48, play/deadband/dead time ~none.
+    J switched the whole fit at once and collapsed; this keeps nominal inside the range."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        import dataclasses
+        self.hifi = dataclasses.replace(self.hifi, phys_kv_range_s=(0.01, 0.03), phys_omega0_scale_range=(0.29, 1.0))
+
+
+@configclass
+class PlenTrack4WalkSlowServoWideHistNoArmEnvCfg(PlenTrack4WalkSlowServoHistNoArmEnvCfg):
+    """Candidate O (2026-12-01 14:30): N + the rest of the robot fit as DR. Isaac leg_eval under the full
+    fit (RealFit cfg, fixed CoM): B 5.2 falls/env-min at CoM -3 mm (0.0 with its own servo), N 0.3 --
+    so Isaac DOES reproduce the failure and N's kv/omega0 DR half-fixed it. Add band 0.02-0.13 (fit
+    0.03, B 0.07-0.13), transport 0-60 ms, servo dead time x1.5, play x0.2, error deadband x0.3.
+    Short (~450 it) fine-tune from N model_14245 before the 16:00 GPU cut-off."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        import dataclasses
+        _real_servo(self, pband=(0.02, 0.13), delay=(0.0, 60.0), derate=(0.75, 1.05))
+        self.hifi = dataclasses.replace(self.hifi, servo_dead_time_scale=1.5, phys_play_scale=0.2,
+                                        servo_err_deadband_scale=0.3)
+
+
+@configclass
+class PlenTrack4WalkSlowServoWideStartHistNoArmEnvCfg(PlenTrack4WalkSlowServoWideHistNoArmEnvCfg):
+    """Candidate P (2026-12-01 16:40): O + stand-then-walk starts. O in MuJoCo walks from spawn 0/4
+    falls but stand 1.5 s then walk 24/24 falls (1.0 s after the command, left foot up, back-left =
+    the robot). Isaac's leg_eval ignores t < 3.5 s so it never saw this. Fine-tuned from O model_14600."""
+
+    walk_start_frac: float = 0.5
+    walk_start_delay_range_s: tuple = (0.5, 3.0)
+
+
+@configclass
+class PlenTrack4WalkNoCwGeneralHistNoArmEnvCfg(PlenTrack4WalkSlowServoWideStartHistNoArmEnvCfg):
+    """Candidate Q (2026-12-02 02:00, operator: train without the 74 g chest counterweight, and a more
+    general policy, robot demo at 12:00). P + (1) torso mass -90..+20 g, so 0 and -74 g (no counterweight)
+    are both inside; (2) whole-body CoM -16..+10 mm (was -10..+14): no counterweight puts it ~5 mm
+    further back, and every first-step failure in the MuJoCo knife grid was CoM >= 3 mm back;
+    (3) 70 % of walk envs stand first, and the clock is set to U(0.0, 0.30) at the walk edge (the bundle
+    pins 0.15). Fine-tuned from P model_15400."""
+
+    walk_start_frac: float = 0.7
+    walk_start_phase_range: tuple = (0.0, 0.30)
+    com_range_x: tuple[float, float] = (-0.0371, 0.0232)   # -16..+10 mm whole body (x 0.431)
+    base_mass_range: tuple[float, float] = (-0.090, 0.020)
+
+
+@configclass
+class PlenTrack4WalkUprightHistNoArmEnvCfg(PlenTrack4WalkRealServoSmoothHistNoArmEnvCfg):
+    """Candidate K (2026-11-30, operator): B's recipe + a sustained-PITCH-lean penalty.
+
+    Robot 11-30 evening, hands-off: B walks without shaking but holds ~7 deg backward lean and falls
+    backward when the trailing foot lifts; X2 holds 7-11 deg forward and falls forward. Survival ~10 s
+    median for both. The upright posture sits between them, so: penalise the 2 s low-passed pitch
+    (rew_lean_bias_x), widen the COM band backward (real COM is behind the sim's) and the torso-IMU
+    mount bias 3 -> 5 deg so the policy cannot trust a fixed 'upright'. Fine-tuned from B model_12046."""
+
+    rew_lean_bias_x = -40.0
+    imu_mount_bias_deg: float = 5.0
+    com_range_x: tuple[float, float] = (-0.0558, 0.0325)
+
+
+@configclass
+class PlenTrack4WalkUprightGeneralHistNoArmEnvCfg(PlenTrack4WalkRealServoSmoothHistNoArmEnvCfg):
+    """Candidate R (2026-12-02 13:00, operator): Q's generalisation WITHOUT the slow-servo DR, plus a
+    lean penalty. Q (knife 90/96) stands in a deep crouch with the torso pitched back ~25 deg in MuJoCo
+    (O and P too: grav x -0.50; B -0.23, K -0.09) -- the robot cannot reproduce it, legs splay and it
+    cannot balance. So: B's servo DR + Q's mass -90..+20 g, CoM -16..+10 mm, 70 % stand-then-walk with
+    the walk-edge clock U(0, 0.3), and rew_lean_bias_x -20 (K's -40 made it upright but knife 3/48).
+    Fine-tuned from B model_12046."""
+
+    rew_lean_bias_x = -20.0
+    walk_start_frac: float = 0.7
+    walk_start_delay_range_s: tuple = (0.5, 3.0)
+    walk_start_phase_range: tuple = (0.0, 0.30)
+    com_range_x: tuple[float, float] = (-0.0371, 0.0232)
+    base_mass_range: tuple[float, float] = (-0.090, 0.020)
+
+
+@configclass
+class PlenTrack4WalkQuasiStaticHistNoArmEnvCfg(PlenTrack4WalkUprightGeneralHistNoArmEnvCfg):
+    """Candidate S (2026-12-02 15:40, operator "R跑完馬上跑二"): a QUASI-STATIC walk on top of R.
+    Every real fall of B/yaw-clamp was backwards and slow (gx -0.1 -> -0.4 in ~0.4 s) after a long
+    single-support with a big lateral shift; the backward catch step is the measured latency wall.
+    A gait whose CoM always stays over the support foot never needs that catch step:
+      * clock 1.6-2.4 s -> 3.0-4.0 s per cycle (shipped 3.5 s -- GAIT_PERIOD on the board!);
+      * double support 33 % -> ~50 % (`gait_swing_deadband` 0.5 -> 0.707 = sin 45 deg);
+      * `rew_capture_point` back on at -40 (Track 3 champion's weight) so the CoM must be over the
+        stance foot BEFORE the other one lifts; gait_contact/swing_height still force the lift;
+      * support polygon shrunk to 60 % per axis (`capture_point_sole_shrink`): the real robot stands
+        on ~3/8 of each sole and the full-sole polygon over-reported stability on 16.9 % of steps;
+      * commands vx -0.005..0.02 (the longer cycle would otherwise need longer strides).
+    Fine-tuned from R's last checkpoint."""
+
+    gait_clock_period_s = 3.5
+    gait_clock_period_range: tuple = (3.0, 4.0)
+    gait_swing_deadband = 0.707
+    rew_capture_point = -40.0
+    capture_point_sole_shrink: float = 0.6
+    command_lin_vel_x_range = (-0.005, 0.02)
+
+
+@configclass
+class PlenTrack4WalkQuasiStaticSlowerHistNoArmEnvCfg(PlenTrack4WalkQuasiStaticHistNoArmEnvCfg):
+    """Candidate T (2026-12-03 01:10, operator "像S這樣讓身體正直+慢走"): S walked 15-20 s hands-off on the
+    real robot (B 2-5 s, R 2.5 s), every fall forward and sudden, not a slow drift. Same recipe, slower:
+    clock 3.0-4.0 s -> 4.0-5.0 s (ship 4.5 s), vx -0.005..0.02 -> -0.005..0.015. Fine-tuned from S."""
+
+    gait_clock_period_s = 4.5
+    gait_clock_period_range: tuple = (4.0, 5.0)
+    command_lin_vel_x_range = (-0.005, 0.015)
+
+
+@configclass
+class PlenTrack4WalkQuasiStaticSlowerSlowServoHistNoArmEnvCfg(PlenTrack4WalkQuasiStaticSlowerHistNoArmEnvCfg):
+    """Candidate V (2026-12-05, operator "從 T 續練加慢舵機"): T + per-env slow-servo DR.
+    MuJoCo knife with the servo no-load speed cut from the hanging steplat fit (3 rad/s) to 1.5 rad/s
+    is the first sim test whose ranking matches the robot (S 28 > R 3, B 2 walked of 48; at 3 rad/s
+    B 34 > R 25 > S 14). The robot is loaded when it walks, the fit was measured hanging. T walks 45/48
+    there, U 0/48. omega0 x0.10-0.50 of 10.47 rad/s = 1.0-5.2 rad/s (knife 1.5 = x0.14, fit 3 = x0.29),
+    velocity feedback 0.01-0.03 (fit 0.01, nominal 0.03). Fine-tuned from T model_16543."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        import dataclasses
+        self.hifi = dataclasses.replace(self.hifi, phys_kv_range_s=(0.01, 0.03), phys_omega0_scale_range=(0.10, 0.50))
+
+
+@configclass
+class PlenTrack4WalkQuasiStaticSlowerSlowServoWeakHistNoArmEnvCfg(PlenTrack4WalkQuasiStaticSlowerSlowServoHistNoArmEnvCfg):
+    """Candidate Z (2026-12-05): V + weaker loaded torque, derate 0.6-1.0 (was 0.75-1.0). Real ankle roll
+    reached only 85 % of the command under load (11-22). Torque alone did not separate B/R/S in the
+    knife, but a loaded servo is both slower AND weaker. From T model_16543."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.events.torque_derate.params["derate_range"] = (0.6, 1.0)
+
+
+@configclass
+class PlenTrack4WalkQuasiStaticSlowestSlowServoHistNoArmEnvCfg(PlenTrack4WalkQuasiStaticSlowerSlowServoHistNoArmEnvCfg):
+    """Candidate Y (2026-12-05): V with an even slower clock, 5.0-6.0 s (ship 5.5), vx -0.005..0.012.
+    S (3.2 s) walked 15-18 s on the robot; T (4.5 s) walks 45/48 knife cells at half servo speed vs S 26:
+    slower has helped every time so far. From T model_16543."""
+
+    gait_clock_period_s = 5.5
+    gait_clock_period_range: tuple = (5.0, 6.0)
+    command_lin_vel_x_range = (-0.005, 0.012)
+
+
+@configclass
+class PlenTrack4WalkQuasiStaticSlowServoHistNoArmEnvCfg(PlenTrack4WalkQuasiStaticHistNoArmEnvCfg):
+    """Candidate W (2026-12-05): S (3.0-4.0 s clock, the one that walked 15-18 s on the robot) + V's slow-servo
+    DR. Tests whether the slower T clock is still needed once the servo speed is randomised. From S 15244."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        import dataclasses
+        self.hifi = dataclasses.replace(self.hifi, phys_kv_range_s=(0.01, 0.03), phys_omega0_scale_range=(0.10, 0.50))
+
+
+@configclass
+class PlenTrack4WalkQuasiStaticSlowerSlowServoWideHistNoArmEnvCfg(PlenTrack4WalkQuasiStaticSlowerSlowServoHistNoArmEnvCfg):
+    """Candidate Vw (2026-12-05): V + the rest of the robot servo fit as DR (O's recipe): band 0.02-0.13,
+    transport 0-60 ms, torque derate 0.75-1.05. From T model_16543."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        _real_servo(self, pband=(0.02, 0.13), delay=(0.0, 60.0), derate=(0.75, 1.05))
+
+
+@configclass
+class PlenTrack4WalkQuasiStaticSteadyHistNoArmEnvCfg(PlenTrack4WalkQuasiStaticHistNoArmEnvCfg):
+    """Candidate U (2026-12-03 01:10): S + a steadier torso. Real S logs: torso gravity-x rocks
+    +-0.15..0.3 every step while walking and each run ends in one forward swing that does not come back.
+    A quasi-static gait needs no catch step, so the instantaneous tilt / tilt-rate penalties that hurt
+    stepping before (rew_base_rotation -60 halved stand survival) are affordable here:
+    rew_base_rotation -2.5 -> -8, rew_ang_vel_penalty -0.2 -> -1.0. Same 3.5 s clock. Fine-tuned from S."""
+
+    rew_base_rotation = -8.0
+    rew_ang_vel_penalty = -1.0
+
+
+@configclass
+class PlenTrack4WalkSmoothStartHistNoArmEnvCfg(PlenTrack4WalkRealServoSmoothHistNoArmEnvCfg):
+    """Candidate M (2026-12-01): B's recipe + stand-then-walk starts, NO lean penalty. K (B + lean
+    penalty) dropped the MuJoCo knife-edge MC from 22/48 walked (B) to 3/48, so L (K + starts) was
+    stopped; M isolates the stand -> walk hypothesis on top of B. Fine-tuned from B model_12046."""
+
+    walk_start_frac: float = 0.5
+    walk_start_delay_range_s: tuple = (0.5, 3.0)
+
+
+@configclass
+class PlenTrack4WalkUprightStartHistNoArmEnvCfg(PlenTrack4WalkUprightHistNoArmEnvCfg):
+    """Candidate L (2026-12-01): K + stand-then-walk starts. Every robot test falls on the first step
+    after the walk command; in MuJoCo B/A/X2 pass or fail that step on sub-mm details. Training never
+    contained the stand -> walk switch (clock jumps from 0 to a mid-cycle phase, history full of
+    standing frames), so half the walk envs now stand 0.5-3 s first."""
+
+    walk_start_frac: float = 0.5
+    walk_start_delay_range_s: tuple = (0.5, 3.0)
+
+
+@configclass
+class PlenTrack4WalkRealServoStandPushHistNoArmEnvCfg(PlenTrack4WalkRealServoHistNoArmEnvCfg):
+    """Weekend candidate F2 (operator, 2026-11-29): stand-only F stood still under the +-0.175 m/s
+    push and never stepped -- the push was small enough to absorb in the ankles. Same RealServo
+    stander, ONE variable changed: the push peak 2.6x (+-0.45 m/s), ramped from 40 % so the catch
+    step has to appear before the push reaches full size. Track 2's splay probe put the narrow
+    stance's no-step limit well below 0.45 m/s, so at the top of the ramp a step is NECESSARY."""
+
+    stand_env_frac: float = 1.0
+    push_velocity_range = (-0.45, 0.45)
+    push_curriculum_start = 0.4
+    push_curriculum_iters = 1000
+
+
+@configclass
+class PlenTrack4WalkRealServoNarNoArmEnvCfg(PlenTrack4WalkSlow32WeakLatRampNoArmEnvCfg):
+    """Weekend candidate E: the SINGLE-FRAME actor (nar lineage, no history) on the RealServo
+    servo/delay and light foot-IMU faults. Hedge: a different architecture. Fine-tuned from nar 7849."""
+
+    stall_torque_nm: float = 0.19
+    lat_curriculum_iters: float = 1.0
+    lat_curriculum_start: float = 1.0
+    foot_imu_noise_acc: float = 2.0
+    foot_imu_noise_gyro: float = 1.0
+    foot_imu_clean_frac: float = 0.5
+    foot_imu_freeze_prob: float = 0.0002
+    foot_imu_freeze_rail_frac: float = 0.25
+
+    def __post_init__(self):
+        super().__post_init__()
+        _real_servo(self)
+
+
+@configclass
+class PlenTrack4WalkSlow32WeakLatHistOracleNoArmEnvCfg(PlenTrack4WalkSlow32WeakLatHistNoArmEnvCfg):
+    """ORACLE diagnostic (never deployable): the Hist actor PLUS the effective servo command, true
+    joint pos/vel and the delay value (+49). If it survives much longer delays than Hist, the
+    bottleneck is information (better history encoders can help); if both collapse at the same
+    delay, it is physics (servo bandwidth/torque, gait timing) and no history will fix it."""
+
+    actor_oracle: bool = True
+    observation_space = 42 * 24 + 49

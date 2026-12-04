@@ -1,0 +1,5 @@
+checkpoint logs/rsl_rl/plen_t4_teacher/2026-12-02_16-34-27_t4_ws_S/model_15244.pt
+4a7686305994b7f8123cb0b9d1059a70  logs/rsl_rl/plen_t4_teacher/2026-12-02_16-34-27_t4_ws_S/model_15244.pt
+2ae8982335d0f39686ceab9dadc8b9c1  /home/dynamix/ws/PLEN_ISAAC/.claude/worktrees/track4/deploy/plen_t4_noarm_ws_S_15244/policy_fp32.onnx
+built on CPU by t4_hist_bundle_cpu.py from reference bundle plen_t4_noarm_nar_7849
+NO ARMS_ON (arms+head removed). NOPOT + FOOT_AUTOFAKE.

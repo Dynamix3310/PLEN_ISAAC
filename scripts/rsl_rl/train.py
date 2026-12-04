@@ -179,7 +179,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         # --load_run/--checkpoint point at a PPO teacher checkpoint, which lives under the
         # teacher's experiment_name ("plen_teacher") -- a different directory entirely.
         if "Distillation" in agent_cfg.algorithm.class_name:
-            teacher_log_root_path = os.path.abspath(os.path.join("logs", "rsl_rl", "plen_teacher"))
+            teacher_log_root_path = os.path.abspath(os.path.join("logs", "rsl_rl", os.environ.get("PLEN_TEACHER_EXP", "plen_teacher")))
             resume_path = get_checkpoint_path(teacher_log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
         else:
             resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)

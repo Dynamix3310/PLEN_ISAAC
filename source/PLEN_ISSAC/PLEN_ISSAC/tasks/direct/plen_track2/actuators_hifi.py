@@ -303,6 +303,12 @@ class Mg90sHiFiCfg:
 
     NOT the same thing as `deadband_rad`, which is GEAR LASH on the output side.
     """
+    servo_dead_time_scale: float = 1.0
+    """2026-11-30: multiplies the per-joint servo dead time (after the bench-rig subtraction). 2.0 is the
+    fit to the robot's steplat (knee 27 -> 54 ms with ~0 transport); 1.0 = unchanged."""
+    servo_err_deadband_scale: float = 1.0
+    """2026-11-30: multiplies the per-joint error deadband (bench `servo_deadband_rad`). 0.3 is the steplat
+    fit (the robot answers a 3 deg step almost like a 5 deg one); 1.0 = unchanged."""
     servo_dead_time_floor_s: float = 0.0
     """Lower clamp on (measured dead time - transport baseline). The bench measured command-to-motion
     END TO END, so its 40.5-96.3 ms already contains the 26-42 ms of transport that the delay ring
@@ -354,6 +360,15 @@ class Mg90sHiFiCfg:
     The derived band ties holding stiffness (stall / pband = 0.67 Nm/rad) to small-step speed, and
     the robot has both slower small steps AND ~4x less shake swing than that band gives (operator,
     2026-11-05) -- which only a velocity term (`phys_vel_feedback_s`) can reconcile."""
+    phys_pband_range_rad: tuple | None = None
+    # 2026-12-01 per-env DR of the velocity feedback and the no-load speed (scale on omega0, on top of
+    # the bench speed spread). The robot's steplat fit (kv 0.01, omega0 3 rad/s = x0.29) breaks every
+    # policy's first step in MuJoCo; Isaac nominal (0.030, 10.47) never showed it. None = scalar nominal.
+    phys_kv_range_s: tuple | None = None
+    phys_omega0_scale_range: tuple | None = None
+    """Per-episode proportional band DR [rad], (lo, hi) uniform; None = the fixed `phys_pband_rad`.
+    Added 2026-11-28: the robot's servo was fitted (MuJoCo, passive hold + the 6-7 Hz closed-loop
+    shake) to 0.08-0.12 rad, so one fixed value is the wrong question."""
     phys_vel_feedback_s: float = 0.030
     """Back-EMF speed feedback in the control IC [s]: drive = (e - kv * omega_m) / pband. With a
     narrow band this sets the small-signal time constant to ~kv (bench: 1/37 s) while leaving the
@@ -611,7 +626,7 @@ def mg90s_physical_step(
         dz = d - torch.clamp(d, -play, play) if torch.is_tensor(play) else d - d.clamp(-play, play)
         engaged = (dz != 0.0).float()
         tau_g = k_gear * dz + c_gear * (omega_m - qd) * engaged
-        drive = torch.clamp(duty - kv * omega_m / pband, -1.0, 1.0) if kv > 0.0 else torch.clamp(duty, -1.0, 1.0)
+        drive = torch.clamp(duty - kv * omega_m / pband, -1.0, 1.0) if (torch.is_tensor(kv) or kv > 0.0) else torch.clamp(duty, -1.0, 1.0)
         tau_m = stall * torch.clamp(drive - omega_m / omega0, -1.0, 1.0)
         w = omega_m + h * (tau_m - tau_g) / j_motor
         # Coulomb friction as a bounded impulse: it can stop the rotor, never reverse it

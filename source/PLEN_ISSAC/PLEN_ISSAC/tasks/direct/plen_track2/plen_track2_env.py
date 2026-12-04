@@ -189,6 +189,10 @@ class PlenTrack2Env(DirectRLEnv):
             capture_point.SOLE_HALF_EXTENT[0],
             capture_point.SOLE_HALF_EXTENT[1] + 0.5 * _extra,
         )
+        # 2026-12-02 quasi-static: the real robot stands on ~3/8 of each sole, so the full-sole polygon
+        # overstates support. Shrink both half-extents about the sole centre. 1.0 = unchanged.
+        _shr = float(getattr(cfg, "capture_point_sole_shrink", 1.0))
+        self._cp_sole_half_extent = (self._cp_sole_half_extent[0] * _shr, self._cp_sole_half_extent[1] * _shr)
 
         self._actions = torch.zeros(self.num_envs, self.cfg.action_space, device=self.device)
         self._previous_actions = torch.zeros(self.num_envs, self.cfg.action_space, device=self.device)
@@ -209,6 +213,26 @@ class PlenTrack2Env(DirectRLEnv):
         self._cmd_scale = torch.full(
             (self.num_envs,), self.cfg.cmd_curriculum_init, device=self.device
         )
+        # Track 4 gait clock (cfg.gait_clock_period_s > 0); inert otherwise.
+        self._gait_phase = torch.zeros(self.num_envs, device=self.device)
+        self._stand_env = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        # 2026-12-01 stand-then-walk (cfg.walk_start_frac): per-env held walk command and the policy
+        # steps left until it is released (-1 = none pending).
+        self._walk_cmd_hold = torch.zeros(self.num_envs, 3, device=self.device)
+        self._walk_start_left = torch.full((self.num_envs,), -1, dtype=torch.long, device=self.device)
+        # Track 4 slow (2026-11-17, all opt-in): per-env clock period (drawn from
+        # cfg.gait_clock_period_range when set), per-env servo ZERO error added to the target
+        # (cfg.joint_zero_bias_deg) and a per-env torso-IMU mount misalignment applied to what the
+        # policy reads (cfg.imu_mount_bias_deg). With the cfg fields absent all three are inert.
+        self._gait_period_s = torch.full(
+            (self.num_envs,), max(float(self.cfg.gait_clock_period_s), 1.0e-6), device=self.device
+        )
+        self._zero_bias = None
+        self._imu_mount_R = None
+        # Track 4 slow32 (opt-in, cfg.foot_imu_corrupt): per-foot fault state, see _corrupt_foot_imu
+        self._fimu_scale = torch.zeros(self.num_envs, 2, device=self.device)
+        self._fimu_freeze = torch.zeros(self.num_envs, 2, dtype=torch.long, device=self.device)
+        self._fimu_hold = torch.zeros(self.num_envs, 2, 6, device=self.device)
 
         # Student proprio-history window (N, H, 62), newest frame last; zeroed on reset. Only
         # allocated when distillation asks for it (cfg.student_history_len > 0) -- PPO runs carry
@@ -220,6 +244,20 @@ class PlenTrack2Env(DirectRLEnv):
                 self.cfg.observation_space,
                 device=self.device,
             )
+
+        # 2026-11-27 actor history / oracle / critic delay info (all opt-in, see the cfg fields).
+        # The window is allocated lazily at the first observation (frame width = proprio width).
+        self._actor_hist = None
+        self._actor_hist_len = int(getattr(self.cfg, "actor_history_len", 0))
+        self._actor_oracle = bool(getattr(self.cfg, "actor_oracle", False))
+        self._critic_delay_info = bool(getattr(self.cfg, "critic_delay_info", False))
+        if self._actor_hist_len > 1 or self._actor_oracle or self._critic_delay_info:
+            from . import symmetry as _sym
+
+            _H = max(1, self._actor_hist_len)
+            _sym.register_layout(*_sym.stacked_layout(_H, ("joint16",) * 3 + ("scalar",) if self._actor_oracle else ()))
+            if self._critic_delay_info:
+                _sym.register_layout(*_sym.critic_layout(("joint16", "scalar")))
 
         self._tilt_cos_threshold = math.cos(math.radians(self.cfg.max_tilt_deg))
 
@@ -380,6 +418,7 @@ class PlenTrack2Env(DirectRLEnv):
             _servo_dead = torch.tensor(
                 _dead_src, device=self.device
             ).unsqueeze(0) - bench_sysid.BENCH_RIG_LATENCY_S
+            _servo_dead = _servo_dead * float(getattr(self.cfg.hifi, "servo_dead_time_scale", 1.0))
             self._servo_dead_steps = torch.clamp(
                 torch.round(_servo_dead / self.physics_dt).long(),
                 min=int(round(self.cfg.hifi.servo_dead_time_floor_s / self.physics_dt)),
@@ -439,6 +478,7 @@ class PlenTrack2Env(DirectRLEnv):
             self._servo_err_deadband = torch.tensor(
                 bench_sysid.joint_vector(_bench_names, "servo_deadband_rad"), device=self.device
             ).unsqueeze(0)
+            self._servo_err_deadband = self._servo_err_deadband * float(getattr(self.cfg.hifi, "servo_err_deadband_scale", 1.0))
             # The loop's own reference, MOTOR side of the gear lash. It must be a separate state
             # from `_servo_target` (the OUTPUT side, after the play operator): feeding the loop its
             # own post-lash output deadlocks the chain -- the output cannot move until the reference
@@ -466,6 +506,10 @@ class PlenTrack2Env(DirectRLEnv):
             self._m_omega = torch.zeros_like(self._m_theta)
             self._m_duty = torch.zeros_like(self._m_theta)
             self._phys_substep = 0
+            # per-env proportional band (hifi.phys_pband_range_rad), resampled every reset
+            self._phys_pband = torch.full((self.num_envs, 1), float(self.cfg.hifi.phys_pband_rad), device=self.device)
+            self._phys_kv = torch.full((self.num_envs, 1), float(self.cfg.hifi.phys_vel_feedback_s), device=self.device)
+            self._phys_w0s = torch.ones((self.num_envs, 1), device=self.device)
 
         # privileged-obs tracking buffers written by the custom EventCfg terms in mdp/events.py
         # (see plen_track2_env_cfg.py). "reset"-mode events (com_displacement, physics_material)
@@ -489,6 +533,7 @@ class PlenTrack2Env(DirectRLEnv):
 
         # low-frequency lateral-tilt state for the lean-bias reward (see _get_rewards)
         self._grav_y_ema = torch.zeros(self.num_envs, device=self.device)
+        self._grav_x_ema = torch.zeros(self.num_envs, device=self.device)  # pitch twin, rew_lean_bias_x
         # low-frequency per-PAIR arm mirror mismatch, for `rew_arm_symmetry_bias` (see _get_rewards)
         self._arm_mismatch_ema = torch.zeros(self.num_envs, len(ARM_MIRROR_PAIRS), device=self.device)
         # control steps left in which the instantaneous arm terms are waived after an impulse (`arm_push_relax_s`)
@@ -509,7 +554,7 @@ class PlenTrack2Env(DirectRLEnv):
             key: torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
             for key in [
                 "alive", "forward_progress", "foot_placement",
-                "lin_vel_tracking", "ang_vel_tracking", "base_rotation", "base_height", "lean_bias",
+                "lin_vel_tracking", "ang_vel_tracking", "base_rotation", "base_height", "lean_bias", "lean_bias_x",
                 "step_chatter", "foot_flat", "ankle_hip_flat",
                 "lin_vel_penalty", "ang_vel_penalty", "feet_air_time", "capture_point",
                 "stance_feet_slip", "feet_distance", "knee_distance",
@@ -518,6 +563,7 @@ class PlenTrack2Env(DirectRLEnv):
                 "arm_default_pose", "arm_symmetry", "arm_symmetry_bias",
                 "arm_swing_abs", "cp_dist_abs", "arm_dev_abs", "arm_asym_abs", "arm_asym_slow", "arm_asym_calm",
                 # gait telemetry, NOT rewards -- "is it stepping or is it frozen?"
+                "gait_contact", "gait_swing_height", "swing_scuff", "swing_sole_clear_mm",
                 "n_touchdown", "single_support_s", "no_contact_s",
                 "n_touchdown_calm", "calm_s", "foot_tilt_abs", "ankle_hip_err_abs",
             ]
@@ -646,9 +692,33 @@ class PlenTrack2Env(DirectRLEnv):
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._tick_push_windows()
+        if float(getattr(self.cfg, "walk_start_frac", 0.0)) > 0.0:
+            self._walk_start_left = torch.where(self._walk_start_left > 0, self._walk_start_left - 1,
+                                                self._walk_start_left)
+            go = self._walk_start_left == 0
+            if bool(go.any()):
+                self._commands[go] = self._walk_cmd_hold[go]
+                self._stand_env[go] = False
+                self._walk_start_left[go] = -1
+                _wspr = getattr(self.cfg, "walk_start_phase_range", None)
+                if _wspr is not None and self.cfg.gait_clock_period_s > 0.0:
+                    n_go = int(go.sum())
+                    ph = sample_uniform(float(_wspr[0]), float(_wspr[1]), (n_go,), self.device)
+                    # minus one step: the clock advances right below, so the first walking step sees ph
+                    self._gait_phase[go] = torch.remainder(ph - self.step_dt / self._gait_period_s[go], 1.0)
+        if self.cfg.gait_clock_period_s > 0.0:
+            self._gait_phase = torch.remainder(self._gait_phase + self.step_dt / self._gait_period_s, 1.0)
         self._previous_previous_actions = self._previous_actions.clone()
         self._previous_actions = self._actions.clone()
         self._actions = actions.clone()
+        # Track 4 smooth (2026-11-16, opt-in via cfg.action_clip): the first walker emitted |a| up to
+        # 71 (p95 7.2) and sat on the joint limits 22 % of the time -- bang-bang that the sim servo
+        # smoothed and the real MG90S did not. Clip in the env, so the stored action, the `actions`
+        # observation and every action penalty all see the clipped value; the robot runner must clip
+        # identically. getattr: additive, no older cfg defines it.
+        _aclip = getattr(self.cfg, "action_clip", None)
+        if _aclip is not None:
+            self._actions = torch.clamp(self._actions, -float(_aclip), float(_aclip))
 
         # a(t) = default pose + per-joint action scale * action (paper eq. 1's "latest scaled
         # action"). Stage A2 deleted the residual feedforward: there is no reference table, no
@@ -656,6 +726,30 @@ class PlenTrack2Env(DirectRLEnv):
         # the entire point of the purge (a policy that only perturbs a fixed clock never has to
         # author a step, so it can never author a catch-step either).
         self._target_joint_pos = self._action_scale_vec * self._actions + self._default_ctrl_joint_pos
+        # Track 4 slow (opt-in): the servo's mechanical zero is not the URDF's. The horn spline and
+        # a hand-set `default_deg` leave each joint a degree or two off, fixed for the life of the
+        # build; the policy has no joint feedback, so it can only learn to be indifferent to it.
+        # Added to the TARGET, so the action, its observation and every action penalty are untouched.
+        if self._zero_bias is not None:
+            self._target_joint_pos = self._target_joint_pos + self._zero_bias
+
+        # DEPLOY-TIME TARGET SLEW LIMIT (2026-11-16, opt-in, OFF unless cfg.target_slew_rad is set).
+        # The Track 4 walker's targets jump ~0.5 rad per step and sit past the joint limits; a real
+        # MG90S executes that literally. With the knob set, the target is clipped to the soft limits
+        # and then moved at most `target_slew_rad` per policy step from the previous one -- what the
+        # robot runner does. The ACTION (and so the policy's own `actions` observation and every
+        # action penalty) is untouched; only the target changes. getattr: additive, no cfg defines it.
+        _slew = getattr(self.cfg, "target_slew_rad", None)
+        if _slew is not None:
+            _lim = self.robot.data.soft_joint_pos_limits[:, self._ctrl_dof_idx]
+            _t = torch.clamp(self._target_joint_pos, _lim[..., 0], _lim[..., 1])
+            if not hasattr(self, "_slew_prev"):
+                self._slew_prev = self._default_ctrl_joint_pos.clone()
+            fresh = (self.episode_length_buf == 0).unsqueeze(-1)
+            prev = torch.where(fresh, self._default_ctrl_joint_pos, self._slew_prev)
+            _t = prev + torch.clamp(_t - prev, -float(_slew), float(_slew))
+            self._slew_prev = _t.clone()
+            self._target_joint_pos = _t
 
         # DEPLOY-TIME ARM LOCK (2026-08-09, opt-in and OFF everywhere by default). On the robot the
         # four arm servos can simply be commanded to a fixed angle and left there: the champion's
@@ -846,6 +940,11 @@ class PlenTrack2Env(DirectRLEnv):
         # per-env speed DR rides on the bench speed draw; the unit itself is the datasheet motor
         omega0 = hifi.phys_no_load_speed_rad_s * (self._servo_speed / self._bench_speed)
         pband = hifi.phys_pband_rad if hifi.phys_pband_rad > 0.0 else omega0 / hifi.phys_bandwidth_1_s
+        if getattr(hifi, "phys_pband_range_rad", None) is not None:
+            pband = self._phys_pband
+        if getattr(hifi, "phys_omega0_scale_range", None) is not None:
+            omega0 = omega0 * self._phys_w0s
+        kv = self._phys_kv if getattr(hifi, "phys_kv_range_s", None) is not None else hifi.phys_vel_feedback_s
         latch = (self._phys_substep % max(int(hifi.phys_frame_steps), 1)) == 0
         self._phys_substep += 1
         qd = self.robot.data.joint_vel[:, self._ctrl_dof_idx]
@@ -855,12 +954,45 @@ class PlenTrack2Env(DirectRLEnv):
             deadband=self._servo_err_deadband, play=self._deadband_rad * hifi.phys_play_scale,
             k_gear=hifi.phys_gear_stiffness, c_gear=hifi.phys_gear_damping,
             j_motor=hifi.phys_motor_inertia, friction=hifi.phys_motor_friction,
-            dt=self.physics_dt, n_sub=int(hifi.phys_inner_substeps), kv=hifi.phys_vel_feedback_s,
+            dt=self.physics_dt, n_sub=int(hifi.phys_inner_substeps), kv=kv,
         )
         tau = tau - hifi.phys_output_friction * torch.tanh(qd / 0.05)
         # keep `_servo_target` meaningful for anything that reads it: the motor-side position
         self._servo_target = self._m_theta
         self.robot.set_joint_effort_target(tau, joint_ids=self._ctrl_dof_idx)
+
+    def _corrupt_foot_imu(self, la, lg, ra, rg):
+        """Foot-IMU fault model for the ACTOR observation (the critic's privileged copy is clean).
+
+        Per episode and per foot, a noise level s ~ U(0, 1) (zero for `foot_imu_clean_frac` of
+        feet) scales per-step uniform noise of half-width `foot_imu_noise_acc` / `_gyro`. Per step
+        and per foot, with probability `foot_imu_freeze_prob` a freeze starts that lasts
+        `foot_imu_freeze_steps` steps and holds either the last value or (for
+        `foot_imu_freeze_rail_frac` of freezes) a random +-rail value per axis -- both seen on the
+        robot. Everything is clipped to the sensor range at the end, as the part would."""
+        cfg = self.cfg
+        acc_rail = float(cfg.imu_accel_clip) if cfg.imu_accel_clip > 0.0 else 19.613
+        gyr_rail = float(cfg.imu_gyro_clip_foot) if cfg.imu_gyro_clip_foot > 0.0 else 17.453
+        rail = torch.tensor([acc_rail] * 3 + [gyr_rail] * 3, device=self.device)
+        amp = torch.tensor([float(cfg.foot_imu_noise_acc)] * 3 + [float(cfg.foot_imu_noise_gyro)] * 3,
+                           device=self.device)
+        x = torch.stack((torch.cat((la, lg), dim=-1), torch.cat((ra, rg), dim=-1)), dim=1)  # (N, 2, 6)
+        x = x + (torch.rand_like(x) * 2.0 - 1.0) * amp * self._fimu_scale.unsqueeze(-1)
+        n = self.num_envs
+        start = (self._fimu_freeze == 0) & (torch.rand(n, 2, device=self.device) < float(cfg.foot_imu_freeze_prob))
+        if bool(start.any()):
+            lo, hi = cfg.foot_imu_freeze_steps
+            dur = torch.randint(int(lo), int(hi) + 1, (n, 2), device=self.device)
+            self._fimu_freeze = torch.where(start, dur, self._fimu_freeze)
+            rail_val = (torch.randint(0, 2, (n, 2, 6), device=self.device).float() * 2.0 - 1.0) * rail
+            use_rail = torch.rand(n, 2, 1, device=self.device) < float(cfg.foot_imu_freeze_rail_frac)
+            hold_new = torch.where(use_rail, rail_val, x)
+            self._fimu_hold = torch.where(start.unsqueeze(-1), hold_new, self._fimu_hold)
+        frozen = self._fimu_freeze > 0
+        x = torch.where(frozen.unsqueeze(-1), self._fimu_hold, x)
+        self._fimu_freeze = torch.clamp(self._fimu_freeze - 1, min=0)
+        x = torch.maximum(torch.minimum(x, rail), -rail)
+        return x[:, 0, :3], x[:, 0, 3:], x[:, 1, :3], x[:, 1, 3:]
 
     def _uniform_noise(self, width: int, scale: float) -> torch.Tensor:
         """Table II convention: additive noise ~ U(-scale, scale)."""
@@ -902,10 +1034,25 @@ class PlenTrack2Env(DirectRLEnv):
         torso_gyro = _gyro(self.imu_torso.data.ang_vel_b, 0, cfg.imu_gyro_clip_torso)
         l_foot_gyro = _gyro(self.imu_l_foot.data.ang_vel_b, 1, cfg.imu_gyro_clip_foot)
         r_foot_gyro = _gyro(self.imu_r_foot.data.ang_vel_b, 2, cfg.imu_gyro_clip_foot)
+        # Track 4 slow32 (opt-in): the real foot IMUs are far dirtier than these. 2026-11-22 walking
+        # record: both feet railed at +-19.6 m/s^2 and +-17.5 rad/s, and the left one froze (same
+        # value for 100+ steps, once stuck at the accel rail). See `_corrupt_foot_imu`.
+        if getattr(cfg, "foot_imu_corrupt", False):
+            l_foot_accel, l_foot_gyro, r_foot_accel, r_foot_gyro = self._corrupt_foot_imu(
+                l_foot_accel, l_foot_gyro, r_foot_accel, r_foot_gyro
+            )
 
         # projected gravity keeps its +-0.06 noise DELIBERATELY: the robot measures +-0.006, so the
         # sim is ~10x dirtier, and that is the safe direction. Do not "correct" it.
         torso_gravity = self.imu_torso.data.projected_gravity_b + self._uniform_noise(3, cfg.noise_projected_gravity)
+        # Track 4 slow (opt-in): the torso IMU is not mounted square to the body. The robot zeroes
+        # the mount by hand (`/api/imu_mount_zero`), and "standing still" has read 7-12 deg on it;
+        # the three torso triplets are rotated by one fixed per-episode pitch/roll error.
+        if self._imu_mount_R is not None:
+            _R = self._imu_mount_R
+            torso_accel = torch.bmm(_R, torso_accel.unsqueeze(-1)).squeeze(-1)
+            torso_gyro = torch.bmm(_R, torso_gyro.unsqueeze(-1)).squeeze(-1)
+            torso_gravity = torch.bmm(_R, torso_gravity.unsqueeze(-1)).squeeze(-1)
 
         # Stage A2: the two gait-clock sin/cos slots are GONE (obs 80 -> 72). There is no clock to
         # publish, in sim or on the robot, and the deployed controller must stop sending one -- see
@@ -930,6 +1077,16 @@ class PlenTrack2Env(DirectRLEnv):
             ),
             dim=-1,
         )
+        if cfg.gait_clock_period_s > 0.0:
+            ang = 2.0 * math.pi * self._gait_phase
+            clk = torch.stack((torch.sin(ang), torch.cos(ang)), dim=-1)
+            # Track 4 smooth (opt-in): stand envs see a ZERO clock, so "stand still" is an explicit
+            # input rather than a 0-command the policy must tell apart from a tiny walk command (the
+            # first walker stepped 64 % single-support at cmd 0). The mirror maps (0,0) to (0,0).
+            # The runner must send (0,0) whenever the command is all zero.
+            if getattr(cfg, "stand_clock_zero", False):
+                clk = torch.where(self._stand_env.unsqueeze(-1), torch.zeros_like(clk), clk)
+            proprio = torch.cat((proprio, clk), dim=-1)
 
         # -- privileged-only additions (dim=60 = 28 fixed + 2*16 noiseless joint pos/vel),
         # noiseless ground truth --
@@ -967,6 +1124,31 @@ class PlenTrack2Env(DirectRLEnv):
 
         critic_obs = torch.cat((proprio, privileged), dim=-1)
         obs = {"policy": proprio, "critic": critic_obs}
+
+        # 2026-11-27 actor history / oracle / critic delay info (opt-in).
+        if self._actor_hist_len > 1 or self._actor_oracle or self._critic_delay_info:
+            eff_cmd = self._processed_joint_pos - self._default_ctrl_joint_pos
+            delay_feat = (self._delay_steps.float() * self.physics_dt * 10.0).unsqueeze(-1)
+            actor = proprio
+            if self._actor_hist_len > 1:
+                if self._actor_hist is None:
+                    self._actor_hist = torch.zeros(
+                        self.num_envs, self._actor_hist_len, proprio.shape[-1], device=self.device
+                    )
+                    self._actor_hist_stamp = -1
+                # Roll only once per simulated step: RslRlVecEnvWrapper.get_observations() calls
+                # _get_observations() again without stepping, which must not push a duplicate frame
+                # (the deploy window advances exactly once per control tick).
+                if self._actor_hist_stamp != self.common_step_counter:
+                    self._actor_hist = torch.roll(self._actor_hist, shifts=-1, dims=1)
+                    self._actor_hist_stamp = self.common_step_counter
+                self._actor_hist[:, -1, :] = proprio
+                actor = self._actor_hist.flatten(1)
+            if self._actor_oracle:
+                actor = torch.cat((actor, eff_cmd, joint_pos_rel, joint_vel, delay_feat), dim=-1)
+            if self._critic_delay_info:
+                critic_obs = torch.cat((critic_obs, eff_cmd, delay_feat), dim=-1)
+            obs = {"policy": actor, "critic": critic_obs, "proprio_now": proprio}
 
         # Student history (cfg.student_history_len > 0): rolling window of the SAME noisy proprio
         # frame, newest LAST, flattened. Zero rows (from _reset_idx) = "no history yet" -- the Pi
@@ -1050,6 +1232,10 @@ class PlenTrack2Env(DirectRLEnv):
         a = float(self.step_dt) / max(1e-6, float(cfg.lean_bias_tau_s))
         self._grav_y_ema = (1.0 - a) * self._grav_y_ema + a * gravity_b[:, 1]
         r_lean_bias = torch.square(self._grav_y_ema) * cfg.rew_lean_bias * dt
+        # Pitch twin (2026-11-30): on the robot B held a ~7 deg backward lean and fell backward, X2 a
+        # 7-11 deg forward lean and fell forward. Same 2 s filter, so a step's forward pitch is cheap.
+        self._grav_x_ema = (1.0 - a) * self._grav_x_ema + a * gravity_b[:, 0]
+        r_lean_bias_x = torch.square(self._grav_x_ema) * float(getattr(cfg, "rew_lean_bias_x", 0.0)) * dt
         base_height = self.robot.data.root_pos_w[:, 2]
         r_base_height = (
             torch.square(torch.clamp(base_height - cfg.base_height_target, max=0.0)) * cfg.rew_base_height * dt
@@ -1382,6 +1568,50 @@ class PlenTrack2Env(DirectRLEnv):
         # -- termination (not dt-scaled: one-time penalty, not a rate) --
         r_termination = self.reset_terminated.float() * cfg.rew_termination
 
+        # -- Track 4 gait clock: contact schedule + swing-foot lift ([l, r] order everywhere) --
+        if cfg.gait_clock_period_s > 0.0:
+            s_ph = torch.sin(2.0 * math.pi * self._gait_phase)
+            db = cfg.gait_swing_deadband
+            swing = torch.stack((s_ph < -db, s_ph > db), dim=1) & ~self._stand_env.unsqueeze(1)
+            in_contact = self.contact_sensor.data.net_forces_w[:, self._feet_body_ids, 2] > 0.1
+            r_gait_contact = (in_contact == ~swing).float().mean(dim=1) * cfg.rew_gait_contact * dt
+            if getattr(cfg, "gait_clear_from_sole", False):
+                # 2026-11-25 (operator: "the swing foot never fully lifts, a corner stays on the floor").
+                # Clearance from the LOWEST of the four sole corners instead of the foot link origin, so
+                # a foot tilted with one corner still on the floor earns no lift. Corners in each foot's
+                # link frame ([l, r]), rotated by the link attitude.
+                q = self.robot.data.body_link_quat_w[:, self._feet_body_ids_robot]          # [N, 2, 4] wxyz
+                p = self.robot.data.body_link_pos_w[:, self._feet_body_ids_robot]           # [N, 2, 3]
+                cx = torch.tensor(cfg.sole_center_x_lr, device=self.device).view(1, 2, 1)
+                hx, hy = 0.5 * cfg.sole_size_xy[0], 0.5 * cfg.sole_size_xy[1]
+                sx = torch.tensor([1.0, 1.0, -1.0, -1.0], device=self.device).view(1, 1, 4)
+                sy = torch.tensor([1.0, -1.0, 1.0, -1.0], device=self.device).view(1, 1, 4)
+                lx = (cx + hx * sx).expand(self.num_envs, 2, 4); ly = (hy * sy).expand(self.num_envs, 2, 4)
+                lz = torch.full_like(lx, cfg.sole_z)
+                w, x, y, z = (q[..., i].unsqueeze(-1) for i in range(4))
+                # world z of R(q) @ [lx, ly, lz]: third row of the rotation matrix
+                zz = (2 * (x * z - w * y)) * lx + (2 * (y * z + w * x)) * ly + (1 - 2 * (x * x + y * y)) * lz
+                foot_z = p[..., 2] + zz.min(dim=-1).values                                  # lowest corner, [N, 2]
+            else:
+                foot_z = self.robot.data.body_link_pos_w[:, self._feet_body_ids_robot, 2]
+            clear = torch.stack((foot_z[:, 0] - foot_z[:, 1], foot_z[:, 1] - foot_z[:, 0]), dim=1)
+            if getattr(cfg, "gait_swing_profile", "square") == "sine":
+                # Track 4 slow: the target height rises from 0 at the edge of the swing window to
+                # the peak at mid-swing. The square target paid nothing for a foot still on its way
+                # up, i.e. it paid for snapping the foot off the floor the instant the window opened.
+                _h = cfg.gait_swing_height_m * torch.clamp((s_ph.abs() - db) / max(1.0 - db, 1.0e-6), 0.0, 1.0)
+                lift = torch.exp(-torch.square((clear - _h.unsqueeze(1)) / cfg.gait_swing_height_sigma_m))
+            else:
+                lift = torch.exp(-torch.square((clear - cfg.gait_swing_height_m) / cfg.gait_swing_height_sigma_m))
+            r_gait_swing_height = (swing.float() * lift).sum(dim=1) * cfg.rew_gait_swing_height * dt
+            # swing foot touching the floor at all (any corner, any force) -- a scuff, not a step
+            r_swing_scuff = (swing & in_contact).float().sum(dim=1) * cfg.rew_swing_scuff * dt
+            self._episode_sums["swing_sole_clear_mm"] += (swing.float() * clear).sum(dim=1) * 1000.0 * dt
+        else:
+            r_swing_scuff = torch.zeros(self.num_envs, device=self.device)
+            r_gait_contact = torch.zeros(self.num_envs, device=self.device)
+            r_gait_swing_height = torch.zeros(self.num_envs, device=self.device)
+
         rewards = {
             "alive": r_alive,
             "forward_progress": r_forward_progress,
@@ -1389,6 +1619,7 @@ class PlenTrack2Env(DirectRLEnv):
             "ang_vel_tracking": r_ang_vel_tracking,
             "base_rotation": r_base_rotation,
             "lean_bias": r_lean_bias,
+            "lean_bias_x": r_lean_bias_x,
             "step_chatter": r_step_chatter,
             "foot_flat": r_foot_flat,
             "ankle_hip_flat": r_ankle_hip_flat,
@@ -1411,6 +1642,9 @@ class PlenTrack2Env(DirectRLEnv):
             "action_rate": r_action_rate,
             "action_smoothness": r_action_smoothness,
             "termination": r_termination,
+            "gait_contact": r_gait_contact,
+            "gait_swing_height": r_gait_swing_height,
+            "swing_scuff": r_swing_scuff,
         }
         reward = torch.sum(torch.stack(list(rewards.values())), dim=0)
 
@@ -1450,6 +1684,7 @@ class PlenTrack2Env(DirectRLEnv):
         # A reset ends any in-flight disturbance -- clear the window and the privileged push obs
         # together, so a fresh episode never inherits a stale impulse.
         self._grav_y_ema[env_ids] = 0.0
+        self._grav_x_ema[env_ids] = 0.0
         self._arm_mismatch_ema[env_ids] = 0.0
         self._arm_relax_left[env_ids] = 0
         self._cp_calm_s[env_ids] = 0.0
@@ -1460,6 +1695,8 @@ class PlenTrack2Env(DirectRLEnv):
         self._push_torque_b[env_ids] = 0.0
         if self.cfg.student_history_len > 0:
             self._student_obs_history[env_ids] = 0.0
+        if self._actor_hist is not None:
+            self._actor_hist[env_ids] = 0.0
 
         # resample per-episode sensor bias (Table IV) and system delay
         num_reset = len(env_ids)
@@ -1472,11 +1709,44 @@ class PlenTrack2Env(DirectRLEnv):
         self._imu_gyro_bias[env_ids] = sample_uniform(
             *self.cfg.bias_imu_gyro_range, (num_reset, 3, 3), self.device
         )
+        _zb = math.radians(float(getattr(self.cfg, "joint_zero_bias_deg", 0.0) or 0.0))
+        if _zb > 0.0:
+            if self._zero_bias is None:
+                self._zero_bias = torch.zeros_like(self._default_ctrl_joint_pos)
+            self._zero_bias[env_ids] = sample_uniform(
+                -_zb, _zb, (num_reset, self._zero_bias.shape[-1]), self.device
+            )
+        if getattr(self.cfg, "foot_imu_corrupt", False):
+            _s = torch.rand(num_reset, 2, device=self.device)
+            _clean = torch.rand(num_reset, 2, device=self.device) < float(self.cfg.foot_imu_clean_frac)
+            self._fimu_scale[env_ids] = torch.where(_clean, torch.zeros_like(_s), _s)
+            self._fimu_freeze[env_ids] = 0
+        _mb = math.radians(float(getattr(self.cfg, "imu_mount_bias_deg", 0.0) or 0.0))
+        if _mb > 0.0:
+            if self._imu_mount_R is None:
+                self._imu_mount_R = torch.eye(3, device=self.device).repeat(self.num_envs, 1, 1)
+            _pr = sample_uniform(-_mb, _mb, (num_reset, 2), self.device)
+            _cp, _sp = torch.cos(_pr[:, 0]), torch.sin(_pr[:, 0])
+            _cr, _sr = torch.cos(_pr[:, 1]), torch.sin(_pr[:, 1])
+            _o, _z = torch.ones_like(_cp), torch.zeros_like(_cp)
+            _Ry = torch.stack((_cp, _z, -_sp, _z, _o, _z, _sp, _z, _cp), dim=-1).reshape(-1, 3, 3)
+            _Rx = torch.stack((_o, _z, _z, _z, _cr, -_sr, _z, _sr, _cr), dim=-1).reshape(-1, 3, 3)
+            self._imu_mount_R[env_ids] = torch.bmm(_Ry, _Rx)
         if self.cfg.mg90s_hifi:
             # Stage B: the BASELINE transport latency is measured, 26-42 ms end to end -- not the
             # old U(0, 30) ms, which included "no latency at all" as a third of its mass. The spikes
             # on top of it are drop-outs, handled per step in _pre_physics_step, not here.
             lo_ms, hi_ms = self.cfg.hifi.transport_delay_range_ms
+            # 2026-11-26 latency curriculum (opt-in): ramp the range from `lat_curriculum_from_ms`
+            # to the cfg range over `lat_curriculum_iters` policy iterations, starting at fraction
+            # `lat_curriculum_start` (re-based on resume, like the push curriculum).
+            if float(getattr(self.cfg, "lat_curriculum_iters", 0.0)) > 0.0:
+                _it = self.common_step_counter / max(1, int(self.cfg.push_curriculum_steps_per_iter))
+                _s0 = float(self.cfg.lat_curriculum_start)
+                _f = min(1.0, _s0 + (1.0 - _s0) * _it / float(self.cfg.lat_curriculum_iters))
+                _lo0, _hi0 = self.cfg.lat_curriculum_from_ms
+                lo_ms, hi_ms = _lo0 + (lo_ms - _lo0) * _f, _hi0 + (hi_ms - _hi0) * _f
+                self._lat_curriculum_frac = _f
             lo_steps = int(round(lo_ms * 1e-3 / self.physics_dt))
             hi_steps = int(round(hi_ms * 1e-3 / self.physics_dt))
             hi_steps = min(hi_steps, self.cfg.system_delay_max_steps)
@@ -1520,6 +1790,15 @@ class PlenTrack2Env(DirectRLEnv):
             self._servo_rate[env_ids] = 0.0
             self._m_theta[env_ids] = self._default_ctrl_joint_pos[env_ids]
             self._m_omega[env_ids] = 0.0
+            _pr = getattr(self.cfg.hifi, "phys_pband_range_rad", None)
+            if _pr is not None:
+                self._phys_pband[env_ids] = sample_uniform(float(_pr[0]), float(_pr[1]), (len(env_ids), 1), self.device)
+            _kr = getattr(self.cfg.hifi, "phys_kv_range_s", None)
+            if _kr is not None:
+                self._phys_kv[env_ids] = sample_uniform(float(_kr[0]), float(_kr[1]), (len(env_ids), 1), self.device)
+            _wr = getattr(self.cfg.hifi, "phys_omega0_scale_range", None)
+            if _wr is not None:
+                self._phys_w0s[env_ids] = sample_uniform(float(_wr[0]), float(_wr[1]), (len(env_ids), 1), self.device)
             self._m_duty[env_ids] = 0.0
 
         # per-env adaptive command curriculum (Legged-Gym style): an env that survives its full
@@ -1547,6 +1826,27 @@ class PlenTrack2Env(DirectRLEnv):
         self._commands[env_ids, 2] = self._cmd_scale[env_ids] * sample_uniform(
             *self.cfg.command_ang_vel_z_range, (num_reset,), self.device
         )
+        if self.cfg.gait_clock_period_s > 0.0:
+            self._gait_phase[env_ids] = torch.rand(num_reset, device=self.device)
+            _prange = getattr(self.cfg, "gait_clock_period_range", None)
+            if _prange is not None:
+                self._gait_period_s[env_ids] = sample_uniform(
+                    float(_prange[0]), float(_prange[1]), (num_reset,), self.device
+                )
+            stand = torch.rand(num_reset, device=self.device) < self.cfg.stand_env_frac
+            self._stand_env[env_ids] = stand
+            self._commands[env_ids] = torch.where(stand.unsqueeze(1), 0.0, self._commands[env_ids])
+            self._walk_start_left[env_ids] = -1
+            _wsf = float(getattr(self.cfg, "walk_start_frac", 0.0))
+            if _wsf > 0.0:
+                late = (~stand) & (torch.rand(num_reset, device=self.device) < _wsf)
+                lo, hi = self.cfg.walk_start_delay_range_s
+                steps = torch.clamp((sample_uniform(float(lo), float(hi), (num_reset,), self.device)
+                                     / self.step_dt).long(), min=1)
+                self._walk_cmd_hold[env_ids] = self._commands[env_ids]
+                self._commands[env_ids] = torch.where(late.unsqueeze(1), 0.0, self._commands[env_ids])
+                self._stand_env[env_ids] = stand | late
+                self._walk_start_left[env_ids] = torch.where(late, steps, torch.full_like(steps, -1))
 
         # joint state: default pose (zero pose, all 16 controlled joints -- arms included, since
         # they are actuated by the policy rather than held stiff, D3).
@@ -1595,5 +1895,7 @@ class PlenTrack2Env(DirectRLEnv):
         extras["Curriculum/push_window_s"] = torch.tensor(
             self.cfg.push_recovery_window_steps * self.step_dt, device=self.device
         )
+        if hasattr(self, "_lat_curriculum_frac"):
+            extras["Curriculum/lat_frac"] = torch.tensor(self._lat_curriculum_frac, device=self.device)
         self.extras["log"] = dict()
         self.extras["log"].update(extras)

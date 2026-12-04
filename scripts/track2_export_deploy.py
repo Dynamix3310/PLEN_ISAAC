@@ -63,6 +63,12 @@ import importlib  # noqa: E402
 import gymnasium as gym  # noqa: E402
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
+
+# cuDNN runs conv1d in TF32 by default (10-bit mantissa). The TCN student is convolutional, so the
+# PyTorch reference actions came out ~5e-3 off the fp32 ONNX graph on CPU (2026-11-16, Track 4) --
+# a reference-precision error, not an export error. Full fp32 for the reference.
+torch.backends.cudnn.allow_tf32 = False
+torch.backends.cuda.matmul.allow_tf32 = False
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper  # noqa: E402
 from rsl_rl.runners import OnPolicyRunner  # noqa: E402
 
@@ -112,7 +118,13 @@ def obs_layout(cfg) -> list[tuple[str, int, str]]:
     writing a contract the robot will misread.
     """
     mid = [] if getattr(cfg, "drop_joint_obs", False) else _OBS_JOINTS
-    return _OBS_HEAD + mid + _OBS_TAIL
+    clock = []
+    if float(getattr(cfg, "gait_clock_period_s", 0.0) or 0.0) > 0.0:
+        # Track 4 (2026-11-16): two extra inputs at the END of the frame, sin/cos(2*pi*phase).
+        # The env advances phase by policy_dt / gait_clock_period_s BEFORE building the frame.
+        clock = [("gait_clock", 2, "(sin, cos) of 2*pi*phase; phase += policy_dt/gait_clock_period_s "
+                  "each step BEFORE the frame is built, wraps at 1.0; boot phase 0")]
+    return _OBS_HEAD + mid + _OBS_TAIL + clock
 
 
 def trained_ceiling(ckpt: Path, cfg) -> tuple[float, int | None]:
@@ -156,6 +168,17 @@ def main() -> int:
 
     agent_cfg = load_cfg_from_registry(args_cli.task, "rsl_rl_cfg_entry_point")
     hist_len = int(getattr(cfg, "student_history_len", 0) or 0)
+    # 2026-11-27: a Track 4 PPO actor with its OWN history window (cfg.actor_history_len, e.g. the
+    # 24-frame H24 teacher). The "policy" group is then already flatten(window[H, frame]) -- frame-
+    # major, newest last, zeros after reset, the same convention as the student window -- and
+    # cfg.observation_space is H * frame. An oracle actor cannot ship (it eats sim-only state).
+    actor_hist = int(getattr(cfg, "actor_history_len", 0) or 0)
+    if getattr(cfg, "actor_oracle", False):
+        raise SystemExit("[EXPORT] this task's actor eats ORACLE (sim-only) inputs -- not deployable")
+    if actor_hist > 1:
+        assert hist_len == 0, "both a student window and an actor window: ambiguous"
+        hist_len = actor_hist
+    frame_dim = int(cfg.observation_space) // (actor_hist if actor_hist > 1 else 1)
     env = gym.make(args_cli.task, cfg=cfg)
     env = RslRlVecEnvWrapper(env, clip_actions=getattr(agent_cfg, "clip_actions", None))
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=args_cli.device)
@@ -177,8 +200,8 @@ def main() -> int:
     layout = obs_layout(cfg)
     obs_names = [n for n, _, _ in layout]
     obs_dims = np.array([d for _, d, _ in layout], dtype=np.int64)
-    assert int(obs_dims.sum()) == int(cfg.observation_space), (
-        f"obs_layout() sums to {int(obs_dims.sum())} but the task declares {cfg.observation_space}. "
+    assert int(obs_dims.sum()) == frame_dim, (
+        f"obs_layout() sums to {int(obs_dims.sum())} but the task's frame is {frame_dim}. "
         "The layout in this script is stale -- fix it before shipping the contract."
     )
     assert len(ctrl_names) == int(cfg.action_space) == len(default_pos)
@@ -196,6 +219,8 @@ def main() -> int:
         # 72-wide frame only appears under the "policy" key.
         if not isinstance(o, torch.Tensor):
             o = o["policy"]
+        if actor_hist > 1:          # the frame is the newest slot of the actor's own window
+            o = o[:, -frame_dim:]
         return o
 
     # What the NETWORK eats: the flattened history window for a TCN student, else the frame.
@@ -261,9 +286,9 @@ def main() -> int:
         "soft_joint_pos_limits before it reaches a servo."
     )
     obs_rule = (
-        f"obs({int(cfg.observation_space)}) = concat of obs_names in order, dims obs_dims. "
+        f"obs({frame_dim}) = concat of obs_names in order, dims obs_dims. "
         "ASSEMBLE FROM obs_names -- do not hardcode the order, it is not the same for every task. "
-        + (f"HISTORY WINDOW: the network input is flatten(history[{hist_len}, {int(cfg.observation_space)}]), "
+        + (f"HISTORY WINDOW: the network input is flatten(history[{hist_len}, {frame_dim}]), "
            "newest frame LAST, one frame appended per policy step. The ring buffer is ZERO-filled on "
            "boot (the sim zeroes it on every reset), so the first frames see mostly zeros -- that is "
            "trained, do not pre-fill it with copies of the first frame. "
@@ -338,7 +363,11 @@ def main() -> int:
         decimation=int(cfg.decimation),
         ema_alpha=float(cfg.ema_alpha),
         # the observation
-        obs_dim=int(cfg.observation_space),
+        obs_dim=frame_dim,
+        gait_clock_period_s=float(getattr(cfg, "gait_clock_period_s", 0.0) or 0.0),
+        # Track 4 smooth (2026-11-16): the runner must clip the action and zero the clock when standing
+        action_clip=float(getattr(cfg, "action_clip", 0.0) or 0.0),
+        stand_clock_zero=bool(getattr(cfg, "stand_clock_zero", False)),
         history_len=hist_len,
         net_input_dim=int(obs_np.shape[1]),
         action_dim=int(cfg.action_space),
