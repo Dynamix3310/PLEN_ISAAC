@@ -1,69 +1,133 @@
-# PLEN-ISAAC — bipedal walking on $2 servos
+<div align="center">
 
-**Sim-to-real deep reinforcement learning for a 3D-printed humanoid built from eighteen MG90S hobby
-servos.** The premise: most legged-locomotion research runs on actuators that cost more per joint
-than this entire robot. If software can compensate for cheap hardware, humanoid research stops
-being gated on a five-figure budget.
+# PLEN-ISAAC
 
-<p align="center">
-  <img src="docs/media/plen_walking_sim.gif" width="620" alt="PLEN walking in NVIDIA Isaac Lab">
-  <br>
-  <em>Champion policy in Isaac Lab — teacher–student distillation, proprioception only.</em>
-</p>
+### Bipedal walking on $2 servos — sim-to-real reinforcement learning for a 3D-printed humanoid
+
+[![Isaac Sim](https://img.shields.io/badge/Isaac%20Sim-5.1-76B900?logo=nvidia&logoColor=white)](https://docs.isaacsim.omniverse.nvidia.com/)
+[![Isaac Lab](https://img.shields.io/badge/Isaac%20Lab-2.x-76B900)](https://isaac-sim.github.io/IsaacLab/)
+[![MuJoCo](https://img.shields.io/badge/MuJoCo-4.0-1f6feb)](https://mujoco.org/)
+[![Python](https://img.shields.io/badge/python-3.11-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![PyTorch](https://img.shields.io/badge/PyTorch-2.7-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
+[![Platform](https://img.shields.io/badge/platform-linux--64-lightgrey)](#getting-started)
+[![Robot](https://img.shields.io/badge/robot-walks%20hands--off-brightgreen)](#results)
+
+[**Results**](#results) · [**Method**](#method) · [**Deployment**](#deployment) · [**Getting started**](#getting-started) · [**Hardware**](#hardware) · [**Work log**](TRACK4_STATUS.md)
+
+<table>
+  <tr>
+    <th>Real robot — hands-off, real time</th>
+    <th>Same policy — MuJoCo sim2sim</th>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/media/real_walk_floor.mp4"><img src="docs/media/real_walk_floor.gif" height="420" alt="PLEN walking hands-off on a wooden floor"></a></td>
+    <td align="center"><a href="docs/media/sim_mujoco_S.mp4"><img src="docs/media/sim_mujoco_S.gif" height="420" alt="The same policy walking in MuJoCo"></a></td>
+  </tr>
+</table>
+
+<sub>Policy <b>S</b> (quasi-static gait, 3.2 s cycle), 2026-12-03. Click a clip for the full-length video. No strap, no hands.</sub>
+
+</div>
+
+---
+
+Most legged-locomotion research runs on actuators that cost more per joint than this entire robot.
+**PLEN-ISAAC asks whether software can make up for hardware**: a 3D-printed PLEN2-derived humanoid,
+twelve USD $2 MG90S hobby servos in the legs, three MPU-6050 IMUs, and a policy trained entirely in
+simulation that runs on the robot's own Arduino UNO Q.
 
 Undergraduate research project funded by Taiwan's **National Science and Technology Council (NSTC)**.
 Advisor: Prof. Chia-Feng Juang, Intelligent Information Laboratory, Department of Electrical
 Engineering, National Chung Hsing University.
 
----
-
-## Status — read this before anything else
-
-This repository is an **honest work log, not a highlight reel.** Negative results are kept, dated,
+This repository is an **honest work log, not a highlight reel**: negative results are kept, dated,
 and left in place.
+
+## News
+
+- **2026-12-05** — Found why the simulator ranked the walking policy *last*: the servo model was
+  fitted with the robot hanging in the air. Halving the motor's no-load speed (a loaded servo) makes
+  the simulator rank policies the way the robot does. Next generation now trains with randomized
+  servo speed. → [Results](#why-the-simulator-picked-the-wrong-gait)
+- **2026-12-03** — 🎉 **First hands-off walk on the floor**: 18.6 s and 15.3 s with a slow
+  quasi-static gait. Every faster gait before it fell within 1.4–5 s.
+- **2026-11** — Track 3: the symmetric policy stands hands-off on the ground.
+- **2026-07-27** — Robot walks **suspended**: 1.57 s gait cycle against the simulator's 1.58 s, zero
+  watchdog trips over 22 509 control steps.
+- **2026-07** — Policy runs on the robot's own compute: ONNX on an Arduino UNO Q, p95 1.909 ms.
+
+## Highlights
+
+| | |
+|---|---|
+| 🦿 **Walks on the floor, hands-off** | 18.6 s / 15.3 s on a 0.77 kg robot driven by $2 servos, policy trained only in simulation |
+| 🔬 **Measured, not assumed** | per-joint servo speed, backlash and dead time on a bench rig; latency measured on the robot; the actuator model carries zero fitted parameters |
+| 🔁 **Isaac Lab → MuJoCo → robot** | every candidate is checked in a second simulator against 48 random perturbations before it touches hardware |
+| 🧠 **Runs on the robot** | 100 Hz closed loop on an Arduino UNO Q; ONNX parity checked against real captured observations |
+| 📉 **Negative results kept** | the simulator's favourite gait was the robot's worst — twice. Both are documented with the fix |
+
+## Status
 
 | | state |
 |---|---|
-| Policy walks in simulation | ✅ Teacher, distilled student, and PPO-fine-tuned student all confirmed |
-| Policy runs on the robot's own compute | ✅ ONNX on an Arduino UNO Q — **p95 1.909 ms**, 0 / 30 000 control-loop overruns in a 5-minute soak |
-| Robot walks **suspended** | ✅ 2026-07-27 — **1.57 s gait cycle measured against the sim's 1.58 s**, zero watchdog trips across 22 509 control steps; a 3-minute soak ran 17 867 steps clean |
-| Robot stands unaided **on the ground** | ✅ Track 3 (2026-11) — the symmetric policy stands hands-off; with the policy off the robot also holds its default pose for >10 s |
-| Robot **walks hands-off on the ground** | ✅ **2026-12-03, Track 4** — a slow quasi-static gait walked **18.6 s and 15.3 s** before falling, servo outputs enabled throughout. Every faster gait before it fell within 1.4–5 s |
-| Walks indefinitely | ❌ **Not yet.** Both runs end in a fall; the torso rocks about **2× more** than in simulation and leans a fixed 4–5° sideways that the simulation does not have |
-| Simulator ranks policies the way the robot does | ⚠️ Only after a fix found 2026-12-05 — see [Track 4](#track-4--walking-on-the-floor). Before it, the simulator ranked the gait that walked **last** |
-
-**The gap between "walks in simulation" and "walks on the floor" is what this project is actually
-about**, and most of the measurement work below exists because of it.
+| Walks in simulation | ✅ Isaac Lab and MuJoCo, every track |
+| Runs on the robot's own compute | ✅ Arduino UNO Q — **p95 1.909 ms** inference, 0 / 30 000 overruns in a 5-minute soak |
+| Walks **suspended** | ✅ 2026-07-27 — gait cycle within 1 % of the simulator |
+| Stands unaided on the ground | ✅ Track 3 — policy on; with the policy off the robot also holds its pose for >10 s |
+| **Walks hands-off on the ground** | ✅ **2026-12-03** — 18.6 s and 15.3 s, servo outputs enabled throughout |
+| Walks indefinitely | ❌ **Not yet.** Both runs end in a fall. The torso rocks ~2× more than in simulation and leans a fixed 4–5° sideways that the simulation does not have |
+| Simulator ranks policies like the robot | ⚠️ Since 2026-12-05 only, and only with the loaded-servo test below |
 
 ---
 
-## Track 4 — walking on the floor
+## Results
 
-Arms removed, 12 leg servos, ~0.77 kg, one MLP policy with a 24-step observation history at 100 Hz,
-no potentiometer feedback. Full state, bundles and the running queue: [`TRACK4_STATUS.md`](TRACK4_STATUS.md).
+### Sim2Sim2Real
 
-**What made it walk** was not a stronger policy but a *slower* one. Candidate S keeps both feet on
-the ground about half of each 3.2 s cycle and is penalized whenever its centre of mass leaves the
-(shrunk) support polygon, so it never needs a fast catch step. Three robot-side fixes were also
-required, each found from a first-step fall: a fixed gait-clock phase at the stand→walk switch, a
-hip-yaw clamp, and clearing the policy's history between runs.
+| Isaac Lab (training, Track 1) | MuJoCo (sim2sim check, Track 4) | Real robot (Track 4) |
+|---|---|---|
+| <img src="docs/media/plen_walking_sim.gif" height="260" alt="Isaac Lab"> | <a href="docs/media/sim_mujoco_S.mp4"><img src="docs/media/sim_mujoco_S.gif" height="260" alt="MuJoCo"></a> | <a href="docs/media/real_walk_desk.mp4"><img src="docs/media/real_walk_desk.gif" height="260" alt="Real robot on a desk"></a> |
 
-**The simulator disagreed.** In a MuJoCo knife-edge test (48 random small perturbations: CoM ±mm,
-hip height, IMU mount angle), S walked the *fewest* cells:
+Full-length videos: [floor, 22 s](docs/media/real_walk_floor.mp4) · [desk, 18 s](docs/media/real_walk_desk.mp4) ·
+[MuJoCo S, 20 s](docs/media/sim_mujoco_S.mp4) · [MuJoCo T, 20 s](docs/media/sim_mujoco_T.mp4).
 
-| servo model in the test | B (fell in 1–5 s) | R (fell in 2–5 s) | **S (walked 15–18 s)** |
+### What made it walk
+
+The robot walked once the policy got **slower**, not stronger. Policy S keeps both feet on the ground
+for about half of each 3.2 s cycle and is penalized whenever its centre of mass leaves a support
+polygon shrunk to 60 % of the sole, so it never needs a fast catch step. Three robot-side fixes were
+also required, each traced from a first-step fall:
+
+| fix | symptom it removed |
+|---|---|
+| Gait clock jumps to a fixed phase (0.15) at the stand→walk switch | from a bad phase the robot fell ~1 s after the walk command |
+| Hip-yaw clamp ±0.25 rad | the robot turned 30–45° on its first steps |
+| Policy history cleared on every STOP→START | each run started from the pose the previous run fell in |
+
+| policy | gait | hands-off on the robot |
+|---|---|---|
+| B | 1.6–2.4 s cycle | falls backwards in 1.4–5 s |
+| R | B + generalized CoM/mass | falls backwards in 2–5 s |
+| **S** | **quasi-static, 3.2 s cycle** | **18.6 s and 15.3 s** |
+
+### Why the simulator picked the wrong gait
+
+Every candidate is screened in MuJoCo against 48 random small perturbations (CoM −6…+3 mm and ±2 mm
+sideways, hip mount ±1 mm, IMU mount ±2° pitch / ±1° roll). The screen ranked S **last**. The servo
+model in that screen had been fitted from step responses recorded while the robot was suspended:
+
+| servo model in the screen | B | R | **S** |
 |---|---|---|---|
-| fitted to the robot **hanging in the air** (no-load speed 3 rad/s) | 34 / 48 | 25 / 48 | 14 / 48 |
-| same, no-load speed **halved** (1.5 rad/s) | 2 / 48 | 3 / 48 | **28 / 48** |
-| same, torque reduced instead (0.13 Nm) | 3 / 48 | 0 / 48 | 1 / 48 |
+| fitted **suspended** (no-load speed 3 rad/s) | 34 / 48 | 25 / 48 | 14 / 48 |
+| torque reduced to 0.13 Nm | 3 / 48 | 0 / 48 | 1 / 48 |
+| **no-load speed halved** (1.5 rad/s) | 2 / 48 | 3 / 48 | **28 / 48** |
+| same, second set of cells | 4 / 48 | 8 / 48 | **29 / 48** |
 
-The servo model had been fitted from step responses recorded while the robot was suspended. Halving
-the motor's no-load speed — what a loaded servo looks like — is the first change that makes the
-simulator rank the three policies the way the robot did, and the result holds on a second set of
-cells. Reducing torque alone does not: everything collapses together. Isaac Lab's own fall-rate
-metric does not correlate with the robot at all (the candidate it scores best walks 0 / 48 cells).
-The next generation is being trained with randomized servo speed and selected with the
-half-speed test.
+Cells walked to the end. Halving the no-load speed — what a loaded servo looks like — is the first
+change that reproduces the robot's ranking; reducing torque alone collapses everything together.
+Isaac Lab's own fall-rate metric does not correlate with the robot at all (its best-scored candidate
+walks 0 / 48 cells). The half-speed screen is now the acceptance test, and the next generation is
+trained with servo speed randomized from 1.0 to 5.2 rad/s.
 
 ---
 
@@ -101,6 +165,28 @@ Two further measured defects, both invisible in simulation:
 ---
 
 ## Method
+
+The project runs in **tracks**, each a long-lived branch with its own question:
+
+| track | question | outcome |
+|---|---|---|
+| 1 | Can a 12-DOF policy trained in Isaac Lab run on the robot's own board? | ✅ walks suspended, gait cycle within 1 % |
+| 2 | 18-DOF full body, terrain, a high-fidelity MG90S model | actuator model with zero fitted parameters; latency measured |
+| 3 | Can it stand on the floor? | ✅ symmetric policy stands hands-off |
+| 4 | Can it walk on the floor? | ✅ 18.6 s hands-off — see [Results](#results) |
+
+### Track 4 policy (the one that walks)
+
+| | |
+|---|---|
+| Network | MLP actor (512-256-128) over a **24-step (0.24 s) history** of 42-dim observations (1 008 inputs), asymmetric critic with privileged state, Lipschitz-constrained policy (LCP) gradient penalty for smooth actions |
+| Observations | command, torso accelerometer / gyro / gravity vector, both foot IMUs, previous action, gait-clock sin/cos — **no joint encoders** |
+| Actions | joint position targets at 100 Hz (12 legs; arms removed on the robot) |
+| Actuator | physical MG90S model: DC torque–speed line, proportional band, gear lash, dead time, with per-env randomization of stall torque, band, latency and (from 2026-12-05) no-load speed |
+| Training | PPO, 4 096 parallel envs, Isaac Lab; each candidate fine-tuned from its predecessor |
+| Acceptance | MuJoCo sim2sim + the 48-cell loaded-servo screen, then hands-off timing on the robot |
+
+### Track 1 pipeline (teacher–student)
 
 Three-stage privileged (teacher–student) learning, following Lee et al., Kumar et al. and
 Hwangbo et al., with the architecture adapted from Katayama et al. (arXiv:2504.00614).
@@ -171,6 +257,11 @@ why the board was measured instead of assumed.
 Writing all twelve channels then cost +138 µs and 100 Hz PWM another +116 µs — both affordable only
 *because* of the bus change.
 
+**Track 4 bundles** (`deploy/plen_t4_noarm_ws_*_ph015_yaw25/`) carry the ONNX policy, the reference
+controller `pi5_run.py`, and the robot-side switches `START_PHASE`, `YAW_CLAMP`, `NOPOT`,
+`FOOT_AUTOFAKE`. Each is parity-checked (`python pi5_run.py --parity`, max error ~1e-6) before it is
+pushed with `scripts/t4_push_bundle.sh`.
+
 ---
 
 ## What the simulator was getting wrong
@@ -187,6 +278,12 @@ Retraining against the *measured* latency produced the current Track 2 champion:
 survival **64.9 % → 88.0 %**, arm asymmetry 10× better with no arm reward term at all. Survival is
 monotone in latency — 64.9 % at 34 ms, 88.0 % at 22.4 ms, 95.2 % at 8.5 ms. **There is no knee.
 Every millisecond counts, and the last ones count most.**
+
+| | sim assumed (Track 4) | measured on hardware |
+|---|---|---|
+| Servo no-load speed | 3 rad/s (fitted suspended) | behaves like ~1.5 rad/s under load (inferred from ranking, not yet measured directly) |
+| Torso sway while walking | — | ~2× the simulation |
+| Static torso roll | 0° | 4–5°, cause unknown |
 
 ---
 
@@ -219,46 +316,48 @@ noise**, which this project has done twice and does not intend to do again.
 
 ---
 
-## Repository layout
+## Getting started
 
-```
-source/PLEN_ISSAC/          Isaac Lab extension — env, rewards, actuator proxy, TCN student
-scripts/rsl_rl/             train / play / distill, ONNX quantization, and the probe suite
-scripts/tools/              URDF conversion, robot inspection, stand check
-deploy/plen_champion/       four ONNX variants + on-robot reference controller
-deploy/HARDWARE_UNOQ.md     Arduino UNO Q bring-up (written as a diff against the ESP32 plan)
-deploy/unoq_bringup/        the five bring-up tests and their measured results
-PLAN.md                     11-phase roadmap
-HANDOFF.md                  full session-by-session state
-TRACK2_SIM2REAL.md          every measured sim/real gap, with evidence strength per row
-TRACK2_LOG.md               dated experiment log — hypotheses, refutations, derivations
-TRACK4_STATUS.md            Track 4 (floor walking): current state, acceptance test, queue
-scripts/mujoco/             MuJoCo sim2sim, servo fits, knife-edge robustness grid
-deploy/plen_t4_noarm_ws_*/  Track 4 on-robot bundles (S = walked hands-off, T = next)
-deploy/plen_t4_steplat/     on-robot servo latency probe (step input while suspended)
-```
-
-Long-lived worktrees: **track 1** (12-DOF, deployment, hardware), **track 2** (18-DOF, terrain,
-high-fidelity MG90S; Track 3 standing grew out of it) and **track 4** (floor walking). GPU work is
-serialized between them.
-
----
-
-## Reproducing
-
-Requires [Isaac Lab](https://isaac-sim.github.io/IsaacLab/main/source/setup/installation/index.html).
+Requires [Isaac Lab](https://isaac-sim.github.io/IsaacLab/main/source/setup/installation/index.html)
+(tested with Isaac Sim 5.1) and, for sim2sim, a separate Python env with `mujoco` and `onnxruntime`.
 
 ```bash
 python -m pip install -e source/PLEN_ISSAC
-python scripts/list_envs.py                              # available tasks
-python scripts/rsl_rl/train.py --task=<TASK> --headless  # train
-python scripts/rsl_rl/play.py  --task=<TASK>             # watch a checkpoint
-python scripts/rsl_rl/play.py  --task=<TASK> --policy_onnx deploy/plen_champion/policy_fp32.onnx
-python scripts/rsl_rl/quantize_policy.py                 # quantize + parity + benchmark
+python scripts/list_envs.py                                   # available tasks
+
+# train a Track 4 candidate (fine-tune from a checkpoint)
+python scripts/rsl_rl/train.py --headless --num_envs 4096 \
+    --task PLEN-Track4-Walk-QuasiStatic-LCP-Hist-NoArm-v0 \
+    --resume --load_run <run> --checkpoint model_<N>.pt
+
+# sim2sim: run an on-robot bundle in MuJoCo
+python scripts/mujoco/sim2sim.py --bundle deploy/plen_t4_noarm_ws_S_15244_ph015_yaw25 \
+    --delays 40 --stall 0.20 --pband 0.10 --walk-s 20 --video out.mp4
+
+# acceptance: the loaded-servo knife-edge screen (48 random cells, 18 s walk)
+KNIFE_OMEGA0=1.5 KNIFE_WALK_S=18 python scripts/mujoco/knife_grid.py \
+    deploy/plen_t4_noarm_ws_T_16543_ph015_yaw25 --mc 48
 ```
 
-Deployment details, joint mapping, calibration order and packet semantics are in
-`deploy/plen_champion/README.md` and `deploy/HARDWARE_ESP32.md`.
+Track 1 (12-DOF) quick start, quantization and board bring-up are in `deploy/plen_champion/README.md`,
+`deploy/HARDWARE_UNOQ.md` and `deploy/HARDWARE_ESP32.md`.
+
+## Repository layout
+
+```
+source/PLEN_ISSAC/           Isaac Lab extension — envs, rewards, MG90S actuator models, robot assets
+scripts/rsl_rl/              train / play / distill, ONNX export and quantization, probes
+scripts/mujoco/              MuJoCo sim2sim, servo fits, knife-edge robustness screen
+scripts/t4_*.py|sh           Track 4 evaluation, bundling and training queue
+deploy/plen_t4_noarm_ws_*/   Track 4 on-robot bundles (S = walked hands-off, T = next)
+deploy/plen_t4_steplat/      on-robot servo latency probe (step input while suspended)
+deploy/plen_champion/        Track 1 bundle: four ONNX variants + reference controller
+deploy/HARDWARE_UNOQ.md      Arduino UNO Q bring-up
+TRACK4_STATUS.md             Track 4: current state, acceptance test, running queue
+TRACK2_SIM2REAL.md           every measured sim/real gap, with evidence strength per row
+TRACK2_LOG.md                dated experiment log — hypotheses, refutations, derivations
+paper/                       draft paper: "What $2 Servos Actually Do"
+```
 
 ---
 
@@ -274,18 +373,28 @@ Deployment details, joint mapping, calibration order and packet semantics are in
 
 ---
 
-## References
+## Citation
 
-Katayama et al., arXiv:2504.00614 · Lee et al. (2020) · Kumar et al. (2021) · Hwangbo et al. (2019)
-· Burda et al. (RND, 2018) · Bai et al. (TCN, 2018) · Gu et al. (Humanoid-Gym) · Radosavovic et al.
-· Haarnoja et al. (2024)
+```bibtex
+@misc{tsai2026plenisaac,
+  title  = {PLEN-ISAAC: Sim-to-Real Bipedal Walking on \$2 Hobby Servos},
+  author = {Tsai, Yun-Wei},
+  year   = {2026},
+  howpublished = {\url{https://github.com/Dynamix3310/PLEN_ISAAC}},
+  note   = {NSTC undergraduate research project, National Chung Hsing University}
+}
+```
 
-Built on the [Isaac Lab project template](https://github.com/isaac-sim/IsaacLabExtensionTemplate)
-and the open-source [PLEN2](https://plen.jp/) platform.
+## Acknowledgements
 
----
+Built on [Isaac Lab](https://github.com/isaac-sim/IsaacLab) and its
+[extension template](https://github.com/isaac-sim/IsaacLabExtensionTemplate),
+[RSL-RL](https://github.com/leggedrobotics/rsl_rl), [MuJoCo](https://github.com/google-deepmind/mujoco),
+and the open-source [PLEN2](https://plen.jp/) platform. Method references: Katayama et al.
+(arXiv:2504.00614), Lee et al. (2020), Kumar et al. (2021), Hwangbo et al. (2019), Burda et al.
+(RND, 2018), Bai et al. (TCN, 2018), Gu et al. (Humanoid-Gym), Radosavovic et al., Haarnoja et al. (2024).
 
 ## Author
 
-**Yun-Wei (Aaron) Tsai** — National Chung Hsing University
+**Yun-Wei (Aaron) Tsai** — National Chung Hsing University ·
 [github.com/Dynamix3310](https://github.com/Dynamix3310) · fatibrother@gmail.com
